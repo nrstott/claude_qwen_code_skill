@@ -1,6 +1,6 @@
 ---
 name: qwen-subagent
-description: Delegate coding tasks to a Qwen Code worker (the `qwen` CLI, running local or other configured models) as a subagent in an isolated git worktree, then review its patch and apply it. Use this whenever the user wants Qwen, qwen code, a local model, or LM Studio to write, fix, refactor or test code, or asks to hand off, delegate or offload coding work to a cheaper or local model, even if they don't say "subagent". Also use it to follow up on, check or clean up an earlier Qwen task. Not for general questions about Qwen models, or for editing Qwen Code's own settings.
+description: Delegate coding tasks to a Qwen Code worker (the `qwen` CLI, running local or other configured models) as a subagent in an isolated git worktree, then review its patch and apply it. Use this whenever the user wants Qwen, qwen code, a local model, or LM Studio to write, fix, refactor or test code, or asks to hand off, delegate or offload coding work to a cheaper or local model, even if they don't say "subagent". Use it by default for coding work when an automatic usage note says a Claude limit is over budget. Also use it to follow up on, check or clean up an earlier Qwen task. Not for general questions about Qwen models, or for editing Qwen Code's own settings.
 ---
 
 # Qwen subagent
