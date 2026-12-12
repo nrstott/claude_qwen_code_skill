@@ -216,7 +216,7 @@ Then apply the patch to the user's checkout, rerun the checks there, and clean u
 
 ```bash
 git -C <repo> apply --check <patch> && git -C <repo> apply <patch>
-python3 <skill-dir>/scripts/qwen_task.py --repo <repo> clean cart-quantity
+python3 <skill-dir>/scripts/qwen_task.py --repo <repo> clean cart-quantity --result applied
 ```
 
 A `WARNING, also changed` line in the report means the user's checkout or another
@@ -230,7 +230,12 @@ clash. It refuses a file with unstaged edits: merge that one by hand rather than
 the user's work for them. Either way, keep the changes already in the checkout.
 
 `clean` deletes the worktree, patch and logs, so run it only once the patch is applied
-or the user has rejected it. Leave changes uncommitted unless the user asked for a
+or the user has rejected it. Say with `--result` what became of the work: `applied`,
+`partly` (you rewrote a good part of it) or `rejected`. `scripts/qwen_stats.py` reports
+from that how much Qwen got done per project and day, next to the user's Claude usage.
+Run it when they ask.
+
+Leave changes uncommitted unless the user asked for a
 commit.
 
 Tell the user what changed, what you verified yourself, and what you had to correct

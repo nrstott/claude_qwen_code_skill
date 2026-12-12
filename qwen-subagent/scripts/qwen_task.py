@@ -7,7 +7,7 @@
   qwen_task.py resume SLUG --brief FILE [--allow CMD]...
   qwen_task.py report SLUG     (also while it runs)
   qwen_task.py stop   SLUG
-  qwen_task.py clean  SLUG
+  qwen_task.py clean  [--result applied|partly|rejected] SLUG
   qwen_task.py queue  [--limit N]
 
 Every task starts from a snapshot of the repo as it is now, including
@@ -98,6 +98,26 @@ def profile_path(repo):
     """One profile per repository, shared by all its worktrees."""
     common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     return HOME / "profiles" / f"{hashlib.sha256(common.encode()).hexdigest()[:16]}.json"
+
+
+def project_of(repo):
+    """The repository this path belongs to; every worktree of it gives the same name."""
+    common = Path(git(repo, "rev-parse", "--path-format=absolute",
+                      "--git-common-dir").decode().strip())
+    return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+
+
+def remember_project(td, repo):
+    """Which project a task folder's group belongs to, so qwen_stats can group tasks."""
+    try:
+        known = json.loads((HOME / "projects.json").read_text())
+    except (OSError, ValueError):
+        known = {}
+    known[td.parent.name] = project_of(repo)
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HOME / f"projects.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(known))
+    tmp.replace(HOME / "projects.json")
 
 
 def load_profile(repo):
@@ -650,6 +670,7 @@ def cmd_run(a, repo):
     links = list(dict.fromkeys(a.link + [p for p in profile["links"] if (repo / p).exists()]))
     copies = list(dict.fromkeys(a.copy + [p for p in profile["copies"] if (repo / p).exists()]))
     td.mkdir(parents=True)
+    remember_project(td, repo)
     base = snapshot_commit(repo, td / "index.tmp")
     git(repo, "worktree", "add", "--detach", str(td / "worktree"), base)
     for path in copies:
@@ -746,11 +767,43 @@ def cmd_stop(a, repo):
     print("stopped; the worktree and patch are kept, so you can report, resume or clean")
 
 
+def work_stats(td, task):
+    """Files and line counts of the patch, made the way report makes it."""
+    tree = snapshot_tree(td / "worktree", td / "index-work.tmp", excluded(task))
+    out = git(td / "worktree", "diff", "--numstat", "--no-ext-diff", "--no-textconv",
+              task["base"], tree).decode(errors="replace")
+    files, added, removed = 0, 0, 0
+    for line in out.splitlines():
+        parts = line.split("\t")
+        files += 1
+        if len(parts) > 1 and parts[0] != "-":  # a binary file counts with no lines
+            added += int(parts[0])
+            removed += int(parts[1])
+    return files, added, removed
+
+
+def record_work(td, task, result):
+    """One line per cleaned task in work.jsonl, so qwen_stats can say what became of it."""
+    try:
+        known = json.loads((HOME / "projects.json").read_text())
+    except (OSError, ValueError):
+        known = {}
+    repo = Path(task["repo"])
+    project = known.get(td.parent.name) or (project_of(repo) if repo.exists() else None)
+    files, added, removed = work_stats(td, task)
+    entry = {"ts": int(time.time()), "group": td.parent.name, "task": td.name,
+             "project": project, "result": result, "rounds": task.get("rounds", 0),
+             "files": files, "added": added, "removed": removed}
+    with (HOME / "work.jsonl").open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
 def cmd_clean(a, repo):
     td = task_dir(repo, a.name)
     task = load(td)
     if task["state"] == "running" and alive(task["pid"]):
         die("the task is still running")
+    record_work(td, task, a.result)
     git(repo, "worktree", "remove", "--force", str(td / "worktree"))
     shutil.rmtree(td)
     print(f"removed {td}")
@@ -853,7 +906,11 @@ def main():
         p.add_argument("--allow", action="append", default=[],
                        help="command prefix the worker may run; repeatable")
         p.add_argument("--minutes", type=int, default=minutes)
-    for name in ("report", "stop", "clean"):
+    cl = sub.add_parser("clean", help="remove a finished task, recording what became of it")
+    cl.add_argument("--result", choices=["applied", "partly", "rejected"],
+                    help="what the caller did with the patch; recorded in work.jsonl")
+    cl.add_argument("name")
+    for name in ("report", "stop"):
         sub.add_parser(name).add_argument("name")
     a = ap.parse_args()
     if a.cmd in ("models", "queue"):

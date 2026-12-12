@@ -109,6 +109,9 @@ if behavior in ("edit", "hold"):
     target = os.environ.get("FAKE_EDIT")
     if target:
         Path(target).write_text(os.environ.get("FAKE_CONTENT", "edited\n"))
+    second = os.environ.get("FAKE_EDIT2")
+    if second:
+        Path(second).write_text(os.environ.get("FAKE_CONTENT2", "new file\n"))
     for name in filter(None, os.environ.get("FAKE_TOUCH", "").split(",")):
         Path(name).write_text("")
 
@@ -169,7 +172,8 @@ class Base(unittest.TestCase):
         (self.qhome / "settings.json").write_text(json.dumps(settings))
 
     def env(self, **fake_env):
-        e = {**os.environ,
+        # Not the caller's Qwen settings: these tests also run inside a Qwen worker.
+        e = {**{k: v for k, v in os.environ.items() if not k.startswith("QWEN_")},
              "QWEN_SUBAGENT_HOME": str(self.home),
              "QWEN_HOME": str(self.qhome),
              "HOME": str(self.tmp / "no-such-real-home"),
@@ -203,10 +207,10 @@ class Base(unittest.TestCase):
         path.write_text(text + "\n")
         return str(path)
 
-    def task(self, *args, timeout=120, **fake_env):
-        """Run qwen_task.py in this repo and wait for it."""
+    def task(self, *args, timeout=120, repo=None, **fake_env):
+        """Run qwen_task.py in this repo (or `repo`) and wait for it."""
         p = subprocess.run(
-            [sys.executable, str(SCRIPT), "--repo", str(self.repo), *map(str, args)],
+            [sys.executable, str(SCRIPT), "--repo", str(repo or self.repo), *map(str, args)],
             env=self.env(**fake_env), capture_output=True, text=True, timeout=timeout)
         return p
 
@@ -518,6 +522,64 @@ class QwenTaskE2ETest(Base):
         worktrees = [line for line in self.git(self.repo, "worktree", "list").splitlines()
                      if line.strip()]
         self.assertEqual(len(worktrees), 1, f"the worktree survived clean: {worktrees}")
+
+    def test_run_records_the_project_of_every_worktree_of_a_repository(self):
+        self.init_repo({"hello.txt": "hello\n"})
+        # An entry from before this run must survive it.
+        (self.home / "projects.json").write_text(json.dumps({"old-group": "elsewhere"}))
+
+        wt = self.tmp / "second-checkout"
+        self.git(self.repo, "worktree", "add", "--detach", str(wt), "HEAD")
+        p = self.task("run", "--name", "pw1", "--brief", self.brief())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.task("run", "--name", "pw2", "--brief", self.brief(), repo=wt)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        known = json.loads((self.home / "projects.json").read_text())
+        self.assertEqual(known["old-group"], "elsewhere")
+        groups = [self.task_path("pw1").parent.name, self.task_path("pw2").parent.name]
+        self.assertNotEqual(groups[0], groups[1], "the two checkouts share one group folder")
+        for g in groups:
+            self.assertEqual(known[g], "repo", f"group {g} was not mapped to the project")
+
+    def test_clean_result_applied_records_the_patch_in_work_jsonl(self):
+        self.init_repo({"hello.txt": "hello\n"})
+        p = self.task("run", "--name", "w1", "--brief", self.brief(),
+                      FAKE_EDIT="hello.txt", FAKE_CONTENT="edited by worker\n",
+                      FAKE_EDIT2="brand-new.txt", FAKE_CONTENT2="one\ntwo\nthree\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        td = self.task_path("w1")
+        group = td.parent.name
+
+        p = self.task("clean", "w1", "--result", "applied")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(td.exists(), "the task folder survived clean")
+
+        lines = (self.home / "work.jsonl").read_text().splitlines()  # there for good now
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertIsInstance(entry["ts"], int)
+        self.assertLessEqual(abs(entry["ts"] - time.time()), 60)
+        self.assertEqual(entry["group"], group)
+        self.assertEqual(entry["task"], "w1")
+        self.assertEqual(entry["project"], "repo")
+        self.assertEqual(entry["result"], "applied")
+        self.assertEqual(entry["rounds"], 1)
+        # hello.txt changed by one line, brand-new.txt added three more.
+        self.assertEqual((entry["files"], entry["added"], entry["removed"]), (2, 4, 1))
+
+    def test_clean_without_result_records_null_and_keeps_the_line(self):
+        self.init_repo({"hello.txt": "hello\n"})
+        p = self.task("run", "--name", "w2", "--brief", self.brief())
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+        p = self.task("clean", "w2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIsNone(self.task_path("w2"), "the task folder survived clean")
+
+        entry = json.loads((self.home / "work.jsonl").read_text().splitlines()[0])
+        self.assertIsNone(entry["result"], "clean without --result must record null")
+        self.assertEqual((entry["files"], entry["added"], entry["removed"]), (0, 0, 0))
 
     def test_too_many_tool_calls_without_an_edit_stop_the_worker(self):
         self.init_repo({"README.md": "# repo\n"})

@@ -17,6 +17,7 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("QWEN_SUBAGENT_HOME", Path.home() / ".cache" / "qwen-subagent"))
 STATE = HOME / "usage.json"
+USAGE_LOG = HOME / "claude-usage.jsonl"
 DAY = 86400
 
 # The 5-hour limit: nudge above this percentage used, if more than this long is left.
@@ -72,15 +73,42 @@ def newest(limit, saved, now):
     return max(limit, saved, key=lambda w: w["used_percentage"])
 
 
+def log_usage(usage, saved, now):
+    """Append what changed since the last reading to claude-usage.jsonl.
+
+    An idle status line adds nothing: a limit is logged only when its percentage
+    moved, its reset moved by more than an hour, or it is new. A failure here
+    must never stop the status line from being printed.
+    """
+    def moved(name):
+        x, was = usage.get(name), saved.get(name)
+        return bool(x) and (not was or x["used_percentage"] != was["used_percentage"]
+                            or abs(x["resets_at"] - was["resets_at"]) > 3600)
+
+    if not any(moved(n) for n in ("seven_day", "five_hour")):
+        return
+    entry = {"ts": int(now)}
+    for name in ("seven_day", "five_hour"):
+        if usage.get(name):
+            entry[name] = usage[name]
+    HOME.mkdir(parents=True, exist_ok=True)
+    with USAGE_LOG.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
 def statusline(data):
     now, saved = time.time(), load()
     seen = windows(data.get("rate_limits") or {})
     usage = {**saved, **{n: newest(x, saved.get(n), now) for n, x in seen.items()}}
-    if usage != saved:
-        HOME.mkdir(parents=True, exist_ok=True)
-        tmp = STATE.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(usage))
-        tmp.replace(STATE)
+    try:
+        if usage != saved:
+            HOME.mkdir(parents=True, exist_ok=True)
+            tmp = STATE.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(usage))
+            tmp.replace(STATE)
+        log_usage(usage, saved, now)
+    except Exception:
+        pass  # saving the numbers must never stop the line from being printed
     parts = [(data.get("model") or {}).get("display_name") or "Claude"]
     for name, label, unit, size in (("seven_day", "week", "d", DAY), ("five_hour", "5h", "h", 3600)):
         x = usage.get(name)
