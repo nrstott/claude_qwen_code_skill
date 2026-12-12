@@ -53,11 +53,13 @@ CHECK_DIR = ".qwen-task"  # in the worktree; never part of the patch
 EFFORT_FILE = ".qwen/settings.json"  # in the worktree, so the user's settings stay as they are
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 MAX_REPLY = 200_000  # characters, about 50k tokens: reasoning models think at length
+MAX_READING = 30  # tool calls before the first edit; a worker can read forever
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
              "exec", "python", "python3", "node", "perl", "ruby"}
 EXIT_MEANING = {41: "authentication failed", 42: "invalid input",
                 44: "sandbox error", 52: "invalid Qwen settings",
                 53: "turn limit reached",
+                "reading": "stopped: many tool calls without changing a file",
                 "runaway": "stopped: one reply went on too long without acting",
                 55: "time or tool-call limit reached"}
 
@@ -254,11 +256,16 @@ class RunawayReply(Exception):
     pass
 
 
+class OnlyReading(Exception):
+    pass
+
+
 class LiveReply:
     """Follows the log to see how long the reply being written is."""
 
     def __init__(self, log):
         self.log, self.offset, self.text, self.kind = log, 0, "", ""
+        self.calls, self.edited = 0, False
 
     def update(self):
         with self.log.open("rb") as f:
@@ -273,6 +280,11 @@ class LiveReply:
                 continue
             if e.get("type") == "assistant":
                 self.text = ""
+                content = (e.get("message") or {}).get("content")
+                for c in content if isinstance(content, list) else []:
+                    if c.get("type") == "tool_use":
+                        self.calls += 1
+                        self.edited |= c.get("name") in ("edit", "write_file")
             elif e.get("type") == "stream_event":
                 delta = (e.get("event") or {}).get("delta") or {}
                 for key, kind in (("thinking", "thinking"), ("text", "writing a message"),
@@ -280,6 +292,14 @@ class LiveReply:
                     if delta.get(key):
                         self.text, self.kind = self.text + delta[key], kind
         return len(self.text)
+
+
+def alive(pid):
+    """Whether the process runs; one that has exited but isn't collected yet does not."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
+    except OSError:
+        return False
 
 
 def load(td):
@@ -429,9 +449,13 @@ def run_worker(td, task, brief, resume, fds):
                     raise subprocess.TimeoutExpired(cmd, task["minutes"] * 60)
                 if reply.update() > task.get("max_reply", MAX_REPLY):
                     raise RunawayReply
+                limit = task.get("max_reading", MAX_READING)
+                if limit and not reply.edited and reply.calls >= limit:
+                    raise OnlyReading
                 time.sleep(1)
             code = p.returncode
-        except (subprocess.TimeoutExpired, KeyboardInterrupt, RunawayReply, BrokenPipeError) as e:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, RunawayReply, OnlyReading,
+                BrokenPipeError) as e:
             # Kept here because Qwen closes the reply off in the log when it is stopped.
             task["cut_off"] = {"kind": reply.kind, "length": len(reply.text),
                                "end": reply.text[-400:]}
@@ -442,7 +466,7 @@ def run_worker(td, task, brief, resume, fds):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
             code = {subprocess.TimeoutExpired: 55, KeyboardInterrupt: "stopped",
-                    RunawayReply: "runaway"}.get(type(e), p.returncode)
+                    RunawayReply: "runaway", OnlyReading: "reading"}.get(type(e), p.returncode)
     task.update(exit_code=code, seconds=round(time.time() - start))
     for e in events(log):
         if e.get("session_id"):
@@ -517,11 +541,8 @@ def report(td):
     stat = git(wt, "diff", "--stat", "--no-ext-diff", task["base"], tree).decode().rstrip()
 
     running = task["state"] == "running"
-    if running:
-        try:
-            os.kill(task["pid"], 0)
-        except ProcessLookupError:
-            running, task["exit_code"] = False, "interrupted"
+    if running and not alive(task["pid"]):
+        running, task["exit_code"] = False, "interrupted"
     code = task.get("exit_code")
     if code == "stopped":
         status = "STOPPED on request"
@@ -619,7 +640,8 @@ def cmd_run(a, repo):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.symlink_to(repo / link)
     task = dict(repo=str(repo), base=base, allow=a.allow, links=links, model=a.model,
-                minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, effort=a.effort, checks=checks,
+                minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, effort=a.effort,
+                max_reading=a.max_reading, checks=checks,
                 state="running", pid=os.getpid())
     save(td, task)
     if checks:
@@ -678,6 +700,8 @@ def cmd_resume(a, repo):
         task["allow"] = list(dict.fromkeys(task["allow"] + a.allow))
     task["minutes"] = a.minutes or task["minutes"]
     task["effort"] = a.effort or task.get("effort")
+    if a.max_reading is not None:
+        task["max_reading"] = a.max_reading
     task["max_reply"] = a.max_reply or task.get("max_reply", MAX_REPLY)
     execute(td, task, read_brief(a.brief), resume=True)
     return report(td)
@@ -688,25 +712,21 @@ def cmd_stop(a, repo):
     task = load(td)
     if task["state"] != "running":
         die("the task is not running")
-    try:
+    with contextlib.suppress(ProcessLookupError):
         os.kill(task["pid"], signal.SIGTERM)
-        for _ in range(60):
-            time.sleep(0.5)
-            os.kill(task["pid"], 0)
-        die("it has not stopped after 30s")
-    except ProcessLookupError:
-        print("stopped; the worktree and patch are kept, so you can report, resume or clean")
+    deadline = time.time() + 30
+    while alive(task["pid"]):
+        if time.time() > deadline:
+            die("it has not stopped after 30s")
+        time.sleep(0.2)
+    print("stopped; the worktree and patch are kept, so you can report, resume or clean")
 
 
 def cmd_clean(a, repo):
     td = task_dir(repo, a.name)
     task = load(td)
-    if task["state"] == "running":
-        try:
-            os.kill(task["pid"], 0)
-            die("the task is still running")
-        except ProcessLookupError:
-            pass
+    if task["state"] == "running" and alive(task["pid"]):
+        die("the task is still running")
     git(repo, "worktree", "remove", "--force", str(td / "worktree"))
     shutil.rmtree(td)
     print(f"removed {td}")
@@ -744,7 +764,7 @@ def cmd_queue(a, _repo):
           + (f"at most {limit} worker(s) at once" if limit else "no limit"))
     for f in sorted(HOME.glob("*/*/task.json")):
         t = json.loads(f.read_text())
-        if t.get("state") != "running" or not Path(f"/proc/{t.get('pid')}").exists():
+        if t.get("state") != "running" or not alive(t.get("pid")):
             continue
         if server_url(t.get("model")) == url:
             what = ("waiting " if t.get("waiting") else "active  "
@@ -794,9 +814,14 @@ def main():
     c = sub.add_parser("resume", help="send a follow-up to a finished task")
     c.add_argument("name")
     for p, minutes, max_reply in ((r, 60, MAX_REPLY), (c, None, None)):
+        p.add_argument("--max-reading", type=int, metavar="CALLS",
+                       default=MAX_READING if p is r else None,
+                       help="stop the worker after this many tool calls without an edit; 0 for "
+                            f"no limit (default: {MAX_READING}, or for resume what the task had)")
         p.add_argument("--effort", choices=EFFORTS,
                        help="how hard the model thinks (default: its own, or for resume what "
-                            "the task had); models map or ignore levels they don't have")
+                            "the task had). The model server must support it: LM Studio "
+                            "accepts it but ignores it (checked December 2026)")
         p.add_argument("--max-reply", type=int, default=max_reply, metavar="CHARS",
                        help=f"stop the worker if one reply grows past this (default: {MAX_REPLY}, "
                             "or for resume what the task had)")

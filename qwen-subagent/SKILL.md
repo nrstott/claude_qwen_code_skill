@@ -70,7 +70,9 @@ expect it to manage; that is how you find its real limit. Don't cut work into ti
 brief and review costs you tokens.
 
 Look at enough of the code to brief and review the task. A modest model needs you to
-find the exact places; a stronger one can explore for itself. Whatever the model, work
+find the exact places; a stronger one can explore for itself. If the task depends on a
+rule or pattern that is spread over other files, work it out and state it in the brief:
+that is where a model that writes good code can still stall. Whatever the model, work
 must be checkable by a command, and you keep the decisions the user would expect you to
 make. For security-sensitive code or subtle concurrency, do it yourself or review it
 line by line, and tell the user which.
@@ -140,6 +142,13 @@ against `--minutes`.
   on a hard step. Only a reply that passes `--max-reply` characters (default 200000)
   without acting is stopped. Then read how it ended: if it was going in circles, narrow
   the task; if it was making progress, `resume` with a higher `--max-reply` and `--minutes`.
+- A worker that makes `--max-reading` tool calls (default 30) without changing a file is
+  stopped: it is usually stuck working something out from the code. Its reading isn't
+  lost, so `resume` and tell it the rule it was looking for, or to start writing. Use 0
+  when the task is to investigate and not to edit.
+- `--effort low` to `xhigh` asks the model to think less or more, for servers that support
+  it. LM Studio accepts the setting but ignores it, so there the size of the task and the
+  detail of the brief are what you can adjust.
 - `--only <check>` uses just that saved check, plus any `--check` given with this run,
   for when the full set is slow.
 - If a check already fails before the worker starts, the run stops there and shows why,
