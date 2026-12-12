@@ -24,9 +24,9 @@ repository; it then applies to every task, session and worktree of it.
 ```bash
 python3 <skill-dir>/scripts/qwen_task.py --repo <repo> setup        # show what is saved
 python3 <skill-dir>/scripts/qwen_task.py --repo <repo> setup \
-  --check build='cabal build --project-dir=jc all' \
-  --check test='cabal test --project-dir=jc --test-show-details=failures' \
-  --copy jc/dist-newstyle
+  --check build='npm run build' \
+  --check test='npm test' \
+  --copy .cache --link node_modules
 ```
 
 If nothing is saved, find the project's own way first: its scripts, Makefile,
