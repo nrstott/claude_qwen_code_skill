@@ -56,6 +56,10 @@ if argv_file:
     with open(argv_file, "a") as f:
         f.write(json.dumps(sys.argv[1:]) + "\n")  # one JSON line per invocation
 
+env_file = os.environ.get("FAKE_ENV_FILE")
+if env_file:
+    Path(env_file).write_text(json.dumps(dict(os.environ)))
+
 note("start")
 behavior = os.environ.get("FAKE_BEHAVIOR", "edit")
 
@@ -76,6 +80,10 @@ elif behavior == "longreply":
     emit({"type": "stream_event",
           "event": {"delta": {"text": os.environ.get("FAKE_CHUNK", "y" * 500)}}})
     time.sleep(60)  # the script stops us once the reply grows past --max-reply
+elif behavior == "cutoff":
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text":
+          "Stream exceeded its 900000ms upstream-wait cap after 26545 chunks"}]}})
+    sys.exit(1)
 elif behavior == "reading":
     tool = os.environ.get("FAKE_TOOL", "read_file")
     for i in range(int(os.environ.get("FAKE_CALLS", "3"))):
@@ -337,6 +345,23 @@ class QwenTaskE2ETest(Base):
         self.assertGreaterEqual(task["cut_off"]["length"], 300)
         pid = int(pidfile.read_text())
         self.wait_for(lambda: not self.alive(pid), what="the stopped fake qwen to die")
+
+    def test_one_reply_may_last_as_long_as_the_task_unless_the_user_set_a_cap(self):
+        self.init_repo({"README.md": "# repo\n"})
+        seen = self.tmp / "env.json"
+        for name, given, expected in (("e1", {}, str(7 * 60_000)),
+                                      ("e2", {"QWEN_STREAM_MAX_LIFETIME_MS": "5"}, "5")):
+            p = self.task("run", "--name", name, "--brief", self.brief(), "--minutes", "7",
+                          FAKE_ENV_FILE=seen, **given)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(seen.read_text())["QWEN_STREAM_MAX_LIFETIME_MS"],
+                             expected)
+
+    def test_a_reply_cut_off_by_qwen_is_named_in_the_status(self):
+        self.init_repo({"README.md": "# repo\n"})
+        p = self.task("run", "--name", "c1", "--brief", self.brief(), FAKE_BEHAVIOR="cutoff")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("Qwen Code cut off one long reply", self.field(p.stdout, "status"))
 
     def test_stop_ends_a_running_task_and_leaves_no_worker(self):
         self.init_repo({"hello.txt": "hello\n"})

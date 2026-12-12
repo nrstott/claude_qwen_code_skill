@@ -437,7 +437,10 @@ def run_worker(td, task, brief, resume, fds):
         # The brief goes in on stdin: list-valued flags swallow positional prompts.
         p = subprocess.Popen(cmd, cwd=td / "worktree", stdin=subprocess.PIPE, stdout=out,
                              stderr=errf, start_new_session=True, pass_fds=fds,
-                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                             # Qwen cuts a reply after 15 minutes and starts it over. Our own
+                             # limits should decide, unless the user has set this themselves.
+                             env={"QWEN_STREAM_MAX_LIFETIME_MS": str(task["minutes"] * 60_000),
+                                  **os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         reply = LiveReply(log)
         try:
             p.stdin.write(("Task:\n" + brief).encode())
@@ -557,6 +560,9 @@ def report(td):
     else:
         status = f"INCOMPLETE: {EXIT_MEANING.get(code, code if isinstance(code, str) else f'exit {code}')}"
 
+    if status.startswith("INCOMPLETE") and "upstream-wait cap" in text:
+        status = ("INCOMPLETE: Qwen Code cut off one long reply, probably more than once; "
+                  "raise QWEN_STREAM_MAX_LIFETIME_MS or give it a smaller task")
     after = task.get("after") or {}
     if not running and after:
         bad = [n for n, x in after.items() if x["code"] != 0]

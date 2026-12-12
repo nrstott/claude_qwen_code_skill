@@ -142,6 +142,8 @@ against `--minutes`.
   on a hard step. Only a reply that passes `--max-reply` characters (default 200000)
   without acting is stopped. Then read how it ended: if it was going in circles, narrow
   the task; if it was making progress, `resume` with a higher `--max-reply` and `--minutes`.
+  One reply can take as long as `--minutes` allows, so on a slow model give a hard task
+  an hour or more.
 - A worker that makes `--max-reading` tool calls (default 30) without changing a file is
   stopped: it is usually stuck working something out from the code. Its reading isn't
   lost, so `resume` and tell it the rule it was looking for, or to start writing. Use 0
