@@ -148,6 +148,11 @@ against `--minutes`.
   the task; if it was making progress, `resume` with a higher `--max-reply` and `--minutes`.
   One reply can take as long as `--minutes` allows, so on a slow model give a hard task
   an hour or more.
+- Qwen Code also caps one reply at about 32,000 tokens, below `--max-reply`. If long
+  replies keep getting lost, the user can raise it for a local model in
+  `~/.qwen/settings.json`: `"extra_body": {"max_tokens": 100000}` in that model's
+  `generationConfig`. Its `QWEN_CODE_MAX_OUTPUT_TOKENS` variable doesn't raise it for
+  models that Qwen Code has its own limit for.
 - A worker that makes `--max-reading` tool calls (default 80) without changing a file is
   stopped. A change across many files can need 50 or more before the first edit, so lower
   it only for small tasks. Its reading isn't lost: if it was getting somewhere, just
