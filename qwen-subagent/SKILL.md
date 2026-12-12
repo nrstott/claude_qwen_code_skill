@@ -5,10 +5,10 @@ description: Delegate coding tasks to a Qwen Code worker (the `qwen` CLI, runnin
 
 # Qwen subagent
 
-You are the lead; Qwen is a junior worker. It types, you own the result. The
-worker is usually a much smaller model than you: good at well-specified changes,
-weak at design, ambiguity and judging its own work. So you spend effort in two
-places, the brief and the review, and the script handles everything between.
+You are the lead and Qwen is the worker: it does the coding, you own the result. The
+model behind it can be anything from a small local one to a large hosted one, so fit
+the size of the task and the detail of the brief to the model. Your effort goes into
+those and the review; the script handles everything between.
 
 `scripts/qwen_task.py` (relative to this file) runs Qwen headless in a git
 worktree that starts from the repo as it is now, uncommitted work included. Every
@@ -50,29 +50,52 @@ and after it finishes, so the report has real results.
 
 ## 2. Scope the task
 
-Look at the relevant code first; you can't brief or review what you haven't seen.
-Delegate pieces that have a clear spec, touch a few files, and can be checked by
-a command. Split larger work into such pieces and make the design decisions
-yourself. Go small with a local model: one function with its tests is a good size, and
-two in one brief has already been enough to get one stuck. If the user asked for Qwen but a piece is a poor fit (subtle
-concurrency, security-sensitive code, an unclear spec), say so and suggest doing
-that piece yourself.
+Run `qwen_task.py models` to see which model is the default, and size tasks by how strong
+it is, not how big. Go by, in this order: how it has done on earlier tasks, what the user
+says about it, and published coding and agent benchmarks. If you don't recognise it, it
+may be newer than your training: look it up rather than guessing from its size. Recent
+small models can match much larger older ones, and a good 3-bit or 4-bit quantization
+can perform close to the full model.
 
-Small tasks take minutes on a local model. Workers queue for it across all sessions
-and repos: one at a time by default, and the rest wait, so you can start several and
-don't need to coordinate with other sessions. `queue` shows who is active and waiting.
+| Model | Hand over | Brief |
+|---|---|---|
+| Modest, or struggling on earlier tasks | One function or fix with its tests | Exact signatures, texts and test values |
+| Strong coder | A feature or refactor across several files, with its tests | Behaviour, constraints and the cases to cover |
+| Near the best available | A whole feature or module, including its design, or a bug to diagnose | The goal, constraints and how to tell it's done |
+
+If you can't tell, start with one modest task. Then go by results: after a
+clean patch, hand over something bigger next time; after a stuck or wrong one, go
+smaller. Now and then, when a failed run would cost little, try slightly more than you
+expect it to manage; that is how you find its real limit. Don't cut work into tiny pieces for a model that can do it whole, since every
+brief and review costs you tokens.
+
+Look at enough of the code to brief and review the task. A modest model needs you to
+find the exact places; a stronger one can explore for itself. Whatever the model, work
+must be checkable by a command, and you keep the decisions the user would expect you to
+make. For security-sensitive code or subtle concurrency, do it yourself or review it
+line by line, and tell the user which.
+
+Use the default model unless the user names another. Switching can load a different
+model on their machine, cost money, or send code to a remote host.
+
+Runs can take many minutes, especially on local hardware, and that is fine. On a local
+server, workers queue across all sessions and repos: one at a time by default, and the
+rest wait, so you can start several and don't need to coordinate with other sessions.
+Hosted models have no limit by default. `queue` shows who is active and waiting.
 Only change the number (`queue --limit N`) when the user asks, since it applies to
 every session. The queue only knows about tasks started with this script, so don't run
 `qwen` directly.
 
-Parallel tasks need different names, and pieces that don't touch the same files. A task doesn't see another's changes, so if one builds
-on another, apply the first patch before starting the second.
+Parallel tasks need different names, and pieces that don't touch the same files. A task
+doesn't see another's changes, so if one builds on another, apply the first patch before
+starting the second.
 
 ## 3. Write the brief
 
 Write it to a file in your scratch directory, not in the repo. The worker sees
 only the brief and the repo. It has none of this conversation, and it doesn't
-read CLAUDE.md, so copy in any conventions that matter.
+read CLAUDE.md, so copy in any conventions that matter. This is the full form, for a
+modest model; for a stronger one, say what must be true and leave the how to it.
 
 ```markdown
 ## Goal
@@ -90,8 +113,8 @@ tests/test_cart.py: existing tests; follow their style
 The cases to add, each with its exact input and expected result
 ```
 
-Spell out the test cases. Left to invent them, a small model can spend most of its time
-deciding on values.
+Spell out the test cases for a modest model, which can otherwise spend much of its time
+deciding on values. Ask a stronger one to choose the cases, and check them in review.
 
 Don't put build or test commands in the brief: the worker gets the saved checks and
 their starting results automatically. For a faster check that only suits this task, add
@@ -104,7 +127,7 @@ checkout instead of its own copy.
 
 ```bash
 python3 <skill-dir>/scripts/qwen_task.py --repo <repo> run \
-  --name cart-quantity --brief <brief.md> --minutes 20
+  --name cart-quantity --brief <brief.md> --minutes 60
 ```
 
 Start it with `run_in_background: true`, since runs often outlast the foreground
@@ -113,9 +136,10 @@ against `--minutes`.
 
 - `report <name>` works during a run and shows what the worker is writing at that
   moment. `stop <name>` ends a run and keeps its work.
-- A reply that passes `--max-reply` characters (default 60000) without acting is stopped
-  automatically. The model was overthinking, so retry with a smaller task, not a higher
-  limit.
+- Long thinking is normal: some models are meant to reason for tens of thousands of tokens
+  on a hard step. Only a reply that passes `--max-reply` characters (default 200000)
+  without acting is stopped. Then read how it ended: if it was going in circles, narrow
+  the task; if it was making progress, `resume` with a higher `--max-reply` and `--minutes`.
 - `--only <check>` uses just that saved check, plus any `--check` given with this run,
   for when the full set is slow.
 - If a check already fails before the worker starts, the run stops there and shows why,

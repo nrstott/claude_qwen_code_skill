@@ -50,7 +50,9 @@ EXCLUDED_TOOLS = ["agent", "list_agents", "send_message", "task_stop", "skill",
 JUNK = ["**/__pycache__/**", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**"]
 # Allowing one of these on its own would allow every command.
 CHECK_DIR = ".qwen-task"  # in the worktree; never part of the patch
-MAX_REPLY = 60_000  # characters; far beyond a normal step, about 15k tokens
+EFFORT_FILE = ".qwen/settings.json"  # in the worktree, so the user's settings stay as they are
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+MAX_REPLY = 200_000  # characters, about 50k tokens: reasoning models think at length
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
              "exec", "python", "python3", "node", "perl", "ruby"}
 EXIT_MEANING = {41: "authentication failed", 42: "invalid input",
@@ -165,7 +167,20 @@ def describe(result):
 
 
 def excluded(task):
-    return [*task["links"], CHECK_DIR]
+    return [*task["links"], CHECK_DIR, *([EFFORT_FILE] if task.get("effort") else [])]
+
+
+def write_effort(td, task):
+    """Set how hard the model thinks, for this task only, on top of the project's settings."""
+    f = td / "worktree" / EFFORT_FILE
+    try:
+        s = json.loads(git(td / "worktree", "show", f"{task['base']}:{EFFORT_FILE}",
+                           check=False) or "{}")
+        s.setdefault("model", {})["reasoningEffort"] = task["effort"]
+    except (ValueError, AttributeError, TypeError):
+        die(f"cannot set the effort: the repo's {EFFORT_FILE} is not plain JSON settings")
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(json.dumps(s, indent=2))
 
 
 def snapshot_tree(cwd, index_file, exclude=()):
@@ -344,6 +359,10 @@ def model_slot(td, task):
 
 
 def execute(td, task, brief, resume=False):
+    # Before any waiting, so that a resumed task doesn't look finished in the queue.
+    task.update(state="running", pid=os.getpid(), phase="worker", exit_code=None,
+                seconds=None, after={}, cut_off=None)
+    save(td, task)
     try:
         with model_slot(td, task) as fds:
             task.update(waiting=False, phase="worker")
@@ -362,6 +381,8 @@ def execute(td, task, brief, resume=False):
 
 
 def run_worker(td, task, brief, resume, fds):
+    if task.get("effort"):
+        write_effort(td, task)
     n = task["rounds"] = task.get("rounds", 0) + 1
     log, err = td / f"round-{n}.jsonl", td / f"round-{n}.stderr"
     (td / f"round-{n}.brief.md").write_text(brief)
@@ -526,7 +547,8 @@ def report(td):
         seconds, so_far = round(time.time() - began.stat().st_mtime), " so far"
     total = ((final or {}).get("usage") or {}).get("total_tokens") or used
     print(f"task:     {td.name}, round {n}, {'?' if seconds is None else seconds}s, "
-          f"{tools} tool calls, {total} tokens{so_far}")
+          f"{tools} tool calls, {total} tokens{so_far}"
+          + (f", effort {task['effort']}" if task.get("effort") else ""))
     print(f"worktree: {wt}\npatch:    {patch}\nlog:      {td / f'round-{n}.jsonl'}")
     print(f"\nchanges since the task began:\n{stat or '  (none)'}")
     if task.get("checks"):
@@ -597,7 +619,7 @@ def cmd_run(a, repo):
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.symlink_to(repo / link)
     task = dict(repo=str(repo), base=base, allow=a.allow, links=links, model=a.model,
-                minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, checks=checks,
+                minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, effort=a.effort, checks=checks,
                 state="running", pid=os.getpid())
     save(td, task)
     if checks:
@@ -655,6 +677,8 @@ def cmd_resume(a, repo):
         allow_rules(a.allow)
         task["allow"] = list(dict.fromkeys(task["allow"] + a.allow))
     task["minutes"] = a.minutes or task["minutes"]
+    task["effort"] = a.effort or task.get("effort")
+    task["max_reply"] = a.max_reply or task.get("max_reply", MAX_REPLY)
     execute(td, task, read_brief(a.brief), resume=True)
     return report(td)
 
@@ -767,11 +791,15 @@ def main():
                    help="don't run the checks before the worker starts")
     r.add_argument("--model")
     r.add_argument("--max-turns", type=int, default=60)
-    r.add_argument("--max-reply", type=int, default=MAX_REPLY, metavar="CHARS",
-                   help="stop the worker if one reply grows past this (default: %(default)s)")
     c = sub.add_parser("resume", help="send a follow-up to a finished task")
     c.add_argument("name")
-    for p, minutes in ((r, 20), (c, None)):
+    for p, minutes, max_reply in ((r, 60, MAX_REPLY), (c, None, None)):
+        p.add_argument("--effort", choices=EFFORTS,
+                       help="how hard the model thinks (default: its own, or for resume what "
+                            "the task had); models map or ignore levels they don't have")
+        p.add_argument("--max-reply", type=int, default=max_reply, metavar="CHARS",
+                       help=f"stop the worker if one reply grows past this (default: {MAX_REPLY}, "
+                            "or for resume what the task had)")
         p.add_argument("--brief", required=True, help="file with the instructions, or -")
         p.add_argument("--allow", action="append", default=[],
                        help="command prefix the worker may run; repeatable")

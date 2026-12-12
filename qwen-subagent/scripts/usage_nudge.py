@@ -99,9 +99,9 @@ def hook(_data):
     note = (
         f"Automatic usage note: the user's Claude {', and their '.join(over)}. That is over the "
         "budget they set. To make it last, they want coding work delegated to Qwen by default: "
-        "use the qwen-subagent skill for implementation, refactoring and tests that can be "
-        "clearly specified. Do it yourself when the edit is smaller than the brief would be, or "
-        "when it needs real judgement, such as design, security or an unclear bug. Prefer Qwen "
+        "use the qwen-subagent skill, which says how to size a task to the model behind it. Hand "
+        "over as much as that model can handle. Do it yourself when the edit is smaller than the "
+        "brief would be, or when the work is beyond the model or security-sensitive. Prefer Qwen "
         "to Claude subagents, and keep your own reading and output lean. If Qwen isn't "
         "available, say so and carry on. What the user asks for in this session comes first.")
     print(json.dumps({"hookSpecificOutput": {
