@@ -53,7 +53,7 @@ CHECK_DIR = ".qwen-task"  # in the worktree; never part of the patch
 EFFORT_FILE = ".qwen/settings.json"  # in the worktree, so the user's settings stay as they are
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 MAX_REPLY = 200_000  # characters, about 50k tokens: reasoning models think at length
-MAX_READING = 30  # tool calls before the first edit; a worker can read forever
+MAX_READING = 80  # tool calls before the first edit; a good 9-file change needed 55
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
              "exec", "python", "python3", "node", "perl", "ruby"}
 EXIT_MEANING = {41: "authentication failed", 42: "invalid input",

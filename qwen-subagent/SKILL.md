@@ -144,10 +144,11 @@ against `--minutes`.
   the task; if it was making progress, `resume` with a higher `--max-reply` and `--minutes`.
   One reply can take as long as `--minutes` allows, so on a slow model give a hard task
   an hour or more.
-- A worker that makes `--max-reading` tool calls (default 30) without changing a file is
-  stopped: it is usually stuck working something out from the code. Its reading isn't
-  lost, so `resume` and tell it the rule it was looking for, or to start writing. Use 0
-  when the task is to investigate and not to edit.
+- A worker that makes `--max-reading` tool calls (default 80) without changing a file is
+  stopped. A change across many files can need 50 or more before the first edit, so lower
+  it only for small tasks. Its reading isn't lost: if it was getting somewhere, just
+  `resume`; if it was hunting for a rule, tell it the rule. Use 0 when the task is to
+  investigate and not to edit.
 - `--effort low` to `xhigh` asks the model to think less or more, for servers that support
   it. LM Studio accepts the setting but ignores it, so there the size of the task and the
   detail of the brief are what you can adjust.
