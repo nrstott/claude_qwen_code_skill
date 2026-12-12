@@ -122,6 +122,10 @@ Don't put build or test commands in the brief: the worker gets the saved checks 
 their starting results automatically. For a faster check that only suits this task, add
 it to the run: `--check focused='python3 -m pytest -q tests/test_cart.py'`.
 
+For work in several parts, say in which order to build them and to save and test each one
+before planning the next, or send one part per round with `resume`. A worker that tries to
+plan everything first can think past the length of one reply and lose all of it.
+
 Use repo-relative paths. An absolute path points the worker at the user's real
 checkout instead of its own copy.
 

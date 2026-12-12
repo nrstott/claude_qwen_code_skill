@@ -80,6 +80,17 @@ elif behavior == "longreply":
     emit({"type": "stream_event",
           "event": {"delta": {"text": os.environ.get("FAKE_CHUNK", "y" * 500)}}})
     time.sleep(60)  # the script stops us once the reply grows past --max-reply
+elif behavior == "lost":
+    for _ in range(4):  # thinks at length, ends without acting, and is started over
+        emit({"type": "stream_event", "event": {"delta": {"thinking": "t" * 25000}}})
+        emit({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "t"}]}})
+        emit({"type": "system", "subtype": "retry"})
+        time.sleep(float(os.environ.get("FAKE_SLEEP", "2")))
+    sys.exit(0)
+elif behavior == "silent":
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+    sys.exit(0)
 elif behavior == "cutoff":
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text":
           "Stream exceeded its 900000ms upstream-wait cap after 26545 chunks"}]}})
@@ -356,6 +367,19 @@ class QwenTaskE2ETest(Base):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(seen.read_text())["QWEN_STREAM_MAX_LIFETIME_MS"],
                              expected)
+
+    def test_long_replies_that_keep_getting_lost_stop_the_worker(self):
+        self.init_repo({"README.md": "# repo\n"})
+        p = self.task("run", "--name", "l1", "--brief", self.brief(), FAKE_BEHAVIOR="lost")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("long replies kept ending", self.field(p.stdout, "status"))
+
+    def test_ending_without_a_change_or_a_message_is_not_a_success(self):
+        self.init_repo({"README.md": "# repo\n"})
+        p = self.task("run", "--name", "s1", "--brief", self.brief(), "--check", "ok=true",
+                      FAKE_BEHAVIOR="silent")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("without changing a file or saying why", self.field(p.stdout, "status"))
 
     def test_a_reply_cut_off_by_qwen_is_named_in_the_status(self):
         self.init_repo({"README.md": "# repo\n"})

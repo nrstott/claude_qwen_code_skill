@@ -54,12 +54,15 @@ EFFORT_FILE = ".qwen/settings.json"  # in the worktree, so the user's settings s
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 MAX_REPLY = 200_000  # characters, about 50k tokens: reasoning models think at length
 MAX_READING = 80  # tool calls before the first edit; a good 9-file change needed 55
+LONG_REPLY, MAX_LOST = 20_000, 2  # stop once this many replies this long were thrown away
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
              "exec", "python", "python3", "node", "perl", "ruby"}
 EXIT_MEANING = {41: "authentication failed", 42: "invalid input",
                 44: "sandbox error", 52: "invalid Qwen settings",
                 53: "turn limit reached",
                 "reading": "stopped: many tool calls without changing a file",
+                "lost": "stopped: long replies kept ending before the worker acted; resume "
+                        "with one small step at a time",
                 "runaway": "stopped: one reply went on too long without acting",
                 55: "time or tool-call limit reached"}
 
@@ -260,12 +263,17 @@ class OnlyReading(Exception):
     pass
 
 
+class LostReplies(Exception):
+    pass
+
+
 class LiveReply:
     """Follows the log to see how long the reply being written is."""
 
     def __init__(self, log):
         self.log, self.offset, self.text, self.kind = log, 0, "", ""
         self.calls, self.edited = 0, False
+        self.ended, self.lost = 0, 0  # length of the last whole reply; replies thrown away
 
     def update(self):
         with self.log.open("rb") as f:
@@ -278,8 +286,12 @@ class LiveReply:
                 e = json.loads(line)
             except ValueError:
                 continue
+            if e.get("type") == "system" and e.get("subtype") == "retry":
+                # Qwen Code starts a reply over when it held neither text nor a tool call.
+                self.lost += max(self.ended, len(self.text)) >= LONG_REPLY
+                self.ended, self.text = 0, ""
             if e.get("type") == "assistant":
-                self.text = ""
+                self.ended, self.text = len(self.text), ""
                 content = (e.get("message") or {}).get("content")
                 for c in content if isinstance(content, list) else []:
                     if c.get("type") == "tool_use":
@@ -452,13 +464,15 @@ def run_worker(td, task, brief, resume, fds):
                     raise subprocess.TimeoutExpired(cmd, task["minutes"] * 60)
                 if reply.update() > task.get("max_reply", MAX_REPLY):
                     raise RunawayReply
+                if reply.lost >= MAX_LOST:
+                    raise LostReplies
                 limit = task.get("max_reading", MAX_READING)
                 if limit and not reply.edited and reply.calls >= limit:
                     raise OnlyReading
                 time.sleep(1)
             code = p.returncode
         except (subprocess.TimeoutExpired, KeyboardInterrupt, RunawayReply, OnlyReading,
-                BrokenPipeError) as e:
+                LostReplies, BrokenPipeError) as e:
             # Kept here because Qwen closes the reply off in the log when it is stopped.
             task["cut_off"] = {"kind": reply.kind, "length": len(reply.text),
                                "end": reply.text[-400:]}
@@ -469,7 +483,8 @@ def run_worker(td, task, brief, resume, fds):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
             code = {subprocess.TimeoutExpired: 55, KeyboardInterrupt: "stopped",
-                    RunawayReply: "runaway", OnlyReading: "reading"}.get(type(e), p.returncode)
+                    RunawayReply: "runaway", OnlyReading: "reading",
+                    LostReplies: "lost"}.get(type(e), p.returncode)
     task.update(exit_code=code, seconds=round(time.time() - start))
     for e in events(log):
         if e.get("session_id"):
@@ -560,6 +575,9 @@ def report(td):
     else:
         status = f"INCOMPLETE: {EXIT_MEANING.get(code, code if isinstance(code, str) else f'exit {code}')}"
 
+    if status.startswith("FINISHED") and not stat and not (final.get("result") or "").strip():
+        status = ("INCOMPLETE: the worker ended without changing a file or saying why; resume "
+                  "with one small step at a time")
     if status.startswith("INCOMPLETE") and "upstream-wait cap" in text:
         status = ("INCOMPLETE: Qwen Code cut off one long reply, probably more than once; "
                   "raise QWEN_STREAM_MAX_LIFETIME_MS or give it a smaller task")
