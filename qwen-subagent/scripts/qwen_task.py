@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""Run Qwen Code headlessly as a coding subagent in an isolated git worktree.
+
+  qwen_task.py models
+  qwen_task.py setup  [--check NAME=COMMAND]... [--copy PATH]... [--link PATH]...
+  qwen_task.py run    --name SLUG --brief FILE [--check NAME=COMMAND]...
+  qwen_task.py resume SLUG --brief FILE [--allow CMD]...
+  qwen_task.py report SLUG     (also while it runs)
+  qwen_task.py stop   SLUG
+  qwen_task.py clean  SLUG
+  qwen_task.py queue  [--limit N]
+
+Every task starts from a snapshot of the repo as it is now, including
+uncommitted and untracked (not ignored) files. The repo itself is never
+modified: the result is a patch for the caller to review and apply.
+
+`setup` saves how to build and test a repo, once, for all its worktrees. Each
+check becomes a script the worker can run, and this program runs the checks too,
+before and after the worker.
+
+Workers take turns on a model server: across all sessions and repos, only --limit of
+them use it at once (1 by default for a local server) and the rest wait.
+Standard library only.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path(os.environ.get("QWEN_SUBAGENT_HOME", Path.home() / ".cache" / "qwen-subagent"))
+CORE_TOOLS = ["read_file", "write_file", "edit", "grep_search", "glob",
+              "list_directory", "run_shell_command"]
+# Tools Qwen registers even when --core-tools is given. Removing them saves
+# context and keeps a worker from nesting agents or leaving its worktree.
+EXCLUDED_TOOLS = ["agent", "list_agents", "send_message", "task_stop", "skill",
+                  "enter_worktree", "exit_worktree", "record_artifact",
+                  "report_findings", "get_goal", "update_goal",
+                  "tool_search", "tool_call"]
+# Build droppings that would otherwise end up in the patch when not ignored.
+JUNK = ["**/__pycache__/**", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**"]
+# Allowing one of these on its own would allow every command.
+CHECK_DIR = ".qwen-task"  # in the worktree; never part of the patch
+MAX_REPLY = 60_000  # characters; far beyond a normal step, about 15k tokens
+TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
+             "exec", "python", "python3", "node", "perl", "ruby"}
+EXIT_MEANING = {41: "authentication failed", 42: "invalid input",
+                44: "sandbox error", 52: "invalid Qwen settings",
+                53: "turn limit reached",
+                "runaway": "stopped: one reply went on too long without acting",
+                55: "time or tool-call limit reached"}
+
+
+def die(msg):
+    sys.exit(f"error: {msg}")
+
+
+def git(cwd, *args, env=None, check=True):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                       env={**os.environ, **(env or {})})
+    if check and p.returncode:
+        die(f"git {' '.join(args)}: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout
+
+
+def repo_root(path):
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=path,
+                       capture_output=True, text=True)
+    if p.returncode:
+        die(f"{path} is not in a git repository; tasks need one for isolation")
+    return Path(p.stdout.strip())
+
+
+def task_dir(repo, name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,50}", name):
+        die("the task name must be lowercase letters, digits and hyphens")
+    tag = hashlib.sha256(str(repo).encode()).hexdigest()[:8]
+    return HOME / f"{repo.name}-{tag}" / name
+
+
+def profile_path(repo):
+    """One profile per repository, shared by all its worktrees."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+    return HOME / "profiles" / f"{hashlib.sha256(common.encode()).hexdigest()[:16]}.json"
+
+
+def load_profile(repo):
+    f = profile_path(repo)
+    p = json.loads(f.read_text()) if f.is_file() else {}
+    return {"checks": {}, "copies": [], "links": [], **p}
+
+
+def parse_checks(items):
+    checks = {}
+    for item in items:
+        name, eq, command = item.partition("=")
+        if not eq or not command.strip() or not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name):
+            die(f"--check {item!r} must look like test='command to run'")
+        checks[name] = command.strip()
+    return checks
+
+
+def check_paths(repo, flag, paths):
+    for p in paths:
+        if Path(p).is_absolute() or ".." in Path(p).parts or not (repo / p).exists():
+            die(f"{flag} {p!r} must be an existing path relative to the repo root")
+
+
+def write_checks(td, task):
+    d = td / "worktree" / CHECK_DIR
+    d.mkdir(exist_ok=True)
+    for name, command in task.get("checks", {}).items():
+        f = d / name
+        f.write_text(f"""#!/bin/bash
+# Runs one check from the top of the worktree. Full output: {CHECK_DIR}/{name}.log
+cd "$(dirname "$0")/.." || exit 1
+log={CHECK_DIR}/{name}.log
+(
+{command}
+) > "$log" 2>&1 < /dev/null
+code=$?
+if [ $code -eq 0 ]; then tail -n 15 "$log"; echo "PASSED: {name}"
+else tail -n 80 "$log"; echo "FAILED: {name} (exit $code). Full output: $log"; fi
+exit $code
+""")
+        f.chmod(0o755)
+
+
+def run_checks(td, task):
+    results = {}
+    for name in task.get("checks", {}):
+        start = time.time()
+        p = subprocess.Popen([f"./{CHECK_DIR}/{name}"], cwd=td / "worktree",
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True,
+                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        try:
+            code = p.wait(task["minutes"] * 60)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            code = "timed out"
+        except KeyboardInterrupt:
+            os.killpg(p.pid, signal.SIGKILL)
+            raise
+        results[name] = {"code": code, "seconds": round(time.time() - start)}
+    return results
+
+
+def describe(result):
+    if result is None:
+        return "not run"
+    code = result["code"]
+    word = ("passed" if code == 0 else code if isinstance(code, str) else f"FAILED (exit {code})")
+    return f"{word} in {result['seconds']}s"
+
+
+def excluded(task):
+    return [*task["links"], CHECK_DIR]
+
+
+def snapshot_tree(cwd, index_file, exclude=()):
+    """Write the working tree to a git tree without touching the real index."""
+    env = {"GIT_INDEX_FILE": str(index_file)}
+    index_file.unlink(missing_ok=True)
+    if git(cwd, "rev-parse", "-q", "--verify", "HEAD", check=False):
+        git(cwd, "read-tree", "HEAD", env=env)
+    git(cwd, "add", "-A", "--", ".", *[f":(exclude){p}" for p in exclude],
+        *[f":(exclude,glob){p}" for p in JUNK], env=env)
+    tree = git(cwd, "write-tree", env=env).decode().strip()
+    index_file.unlink(missing_ok=True)
+    return tree
+
+
+def snapshot_commit(repo, index_file):
+    tree = snapshot_tree(repo, index_file)
+    head = git(repo, "rev-parse", "-q", "--verify", "HEAD", check=False).decode().strip()
+    ident = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER")
+             for k, v in (("NAME", "qwen-subagent"), ("EMAIL", "qwen-subagent@localhost"))}
+    parent = ["-p", head] if head else []
+    return git(repo, "commit-tree", tree, *parent, "-m", "qwen-subagent base",
+               env=ident).decode().strip()
+
+
+def allow_rules(commands):
+    rules = []
+    for c in commands:
+        c = c.strip().removesuffix("*").strip()
+        if not c or c in TOO_BROAD or re.search(r"[;&|<>`$()\n*]", c):
+            die(f"--allow {c!r} is too broad or is not a plain command prefix")
+        rules += [f"Bash({c})", f"Bash({c} *)"]
+    return rules
+
+
+def worker_rules(commands, checks=None):
+    if checks:
+        shell = ("The project's checks are ready-made scripts. Run them exactly like this, "
+                 "from the current directory, as often as you need:\n"
+                 + "\n".join(f"  ./{CHECK_DIR}/{n}" for n in checks)
+                 + "\nSet the shell tool's timeout to 600000 for them. Each prints PASSED or "
+                   f"FAILED and the end of its output; all of it is in {CHECK_DIR}/<name>.log. "
+                   "Don't work out build or test commands of your own.")
+        if commands:
+            shell += ("\nYou may also run commands starting with: " + "; ".join(commands)
+                      + ". Any other command is refused; do not retry it.")
+        else:
+            shell += "\nAny other command is refused; do not retry it."
+    elif commands:
+        shell = ("Shell access is limited to commands starting with:\n"
+                 + "\n".join(f"  {c}" for c in commands)
+                 + "\nRun them plainly, from the current directory, without cd, pipes, "
+                   "redirects or chaining. Anything else is refused; do not retry it.\n"
+                   "A command is killed after 2 minutes unless you set the shell tool's "
+                   "timeout (milliseconds, at most 600000). Set 600000 for builds and "
+                   "full test suites. After a timeout, rerun: most builds continue "
+                   "from where they stopped.")
+    else:
+        shell = "You have no shell access. Do not try to run commands."
+    return f"""You are a coding worker running unattended. Nobody can answer questions.
+- Work only inside the current directory, and use paths relative to it when you report.
+- Do what the task asks and nothing more: no drive-by refactors, reformatting or new dependencies.
+- Never make a check pass by weakening, skipping or special-casing tests.
+- If the task is ambiguous, take the simplest reading and say which one you took.
+- If you cannot finish, stop and say what blocks you. An honest partial result is useful; a false success is not.
+{shell}
+Finish with a short report: what you changed per file, which commands you ran and their actual outcome, and anything unfinished or doubtful."""
+
+
+class RunawayReply(Exception):
+    pass
+
+
+class LiveReply:
+    """Follows the log to see how long the reply being written is."""
+
+    def __init__(self, log):
+        self.log, self.offset, self.text, self.kind = log, 0, "", ""
+
+    def update(self):
+        with self.log.open("rb") as f:
+            f.seek(self.offset)
+            data = f.read()
+        end = data.rfind(b"\n") + 1  # leave a line that is still being written
+        self.offset += end
+        for line in data[:end].splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("type") == "assistant":
+                self.text = ""
+            elif e.get("type") == "stream_event":
+                delta = (e.get("event") or {}).get("delta") or {}
+                for key, kind in (("thinking", "thinking"), ("text", "writing a message"),
+                                  ("partial_json", "writing a tool call")):
+                    if delta.get(key):
+                        self.text, self.kind = self.text + delta[key], kind
+        return len(self.text)
+
+
+def load(td):
+    f = td / "task.json"
+    if not f.is_file():
+        die(f"no task here: {td}")
+    return json.loads(f.read_text())
+
+
+def save(td, task):
+    (td / "task.json").write_text(json.dumps(task, indent=2))
+
+
+def settings():
+    f = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen")) / "settings.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError) as e:
+        die(f"cannot read {f}: {e}")
+
+
+def server_url(model=None):
+    s = settings()
+    model = model or (s.get("model") or {}).get("name")
+    for entries in (s.get("modelProviders") or {}).values():
+        for m in entries:
+            if m["id"] == model:
+                return m.get("baseUrl", "").rstrip("/")
+    return ""
+
+
+def server_limit(url):
+    """How many workers may use this server at once; 0 means no limit."""
+    f = HOME / "limits.json"
+    limits = json.loads(f.read_text()) if f.is_file() else {}
+    own_hardware = re.match(r"https?://(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|"
+                            r"[^/:]+\.local\b)", url)
+    return limits.get(url, 1 if own_hardware else 0)
+
+
+def slot_file(url, i):
+    return HOME / "slots" / hashlib.sha256(url.encode()).hexdigest()[:12] / f"{i}.lock"
+
+
+@contextlib.contextmanager
+def model_slot(td, task):
+    """Hold one of the server's slots, waiting for one if need be.
+
+    The slots are file locks, so the system frees them if a session dies. Yields the
+    descriptors to pass to the worker: a worker that outlives us still holds its slot.
+    """
+    url = server_url(task.get("model"))
+    while limit := server_limit(url):  # read each time, so a new limit applies to waiters
+        for i in range(limit):
+            path = slot_file(url, i)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            f = path.open("a+")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            try:
+                f.truncate(0)
+                f.write(str(td))
+                f.flush()
+                yield (f.fileno(),)
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                f.close()
+            return
+        if not task.get("waiting"):
+            task["waiting"] = True
+            save(td, task)
+        time.sleep(2)
+    yield ()
+
+
+def execute(td, task, brief, resume=False):
+    try:
+        with model_slot(td, task) as fds:
+            task.update(waiting=False, phase="worker")
+            code = run_worker(td, task, brief, resume, fds)
+    except KeyboardInterrupt:  # stopped while waiting for a slot
+        task.update(state="finished", exit_code="stopped", waiting=False)
+        save(td, task)
+        raise
+    # The checks don't use the model, so the next worker can start meanwhile.
+    write_checks(td, task)  # as given, whatever happened to the files meanwhile
+    task["phase"] = "running the checks after the worker"
+    save(td, task)
+    task["after"] = {} if code == "stopped" else run_checks(td, task)
+    task["state"] = "finished"
+    save(td, task)
+
+
+def run_worker(td, task, brief, resume, fds):
+    n = task["rounds"] = task.get("rounds", 0) + 1
+    log, err = td / f"round-{n}.jsonl", td / f"round-{n}.stderr"
+    (td / f"round-{n}.brief.md").write_text(brief)
+    # Not auto-edit: that mode also approves writes outside the worktree. In default
+    # mode only the rules below are approved, and headless runs refuse the rest.
+    cmd = ["qwen", "--approval-mode", "default", "--output-format", "stream-json",
+           "--include-partial-messages",  # so report can show a long reply as it grows
+           "--max-wall-time", f"{task['minutes']}m",
+           "--max-session-turns", str(task["max_turns"]),
+           "--append-system-prompt", worker_rules(task["allow"], task.get("checks")),
+           # No MCP servers: a worker has no business in the user's accounts.
+           "--allowed-mcp-server-names", "none",
+           "--core-tools", *CORE_TOOLS, "--exclude-tools", *EXCLUDED_TOOLS,
+           # Edits follow symlinks, so without this a linked path is writable.
+           *[f"Edit(./{p}{tail})" for p in excluded(task) for tail in ("", "/**")],
+           "--allowed-tools", "Edit(./**)", *allow_rules(
+               task["allow"] + [f"./{CHECK_DIR}/{n}" for n in task.get("checks", {})]),
+           # Linked paths resolve outside the worktree, where reads need a rule too.
+           *[f"Read({root}/{p}{tail})" for p in task["links"]
+             for root in (".", f"/{task['repo']}") for tail in ("", "/**")]]
+    if task.get("model"):
+        cmd += ["--model", task["model"]]
+    if resume:
+        if not task.get("session_id"):
+            die("this task has no session to resume; start a new one")
+        cmd += ["--resume", task["session_id"]]
+
+    task.update(state="running", pid=os.getpid(), after={}, cut_off=None)
+    save(td, task)
+    start = time.time()
+    with log.open("wb") as out, err.open("wb") as errf:
+        # The brief goes in on stdin: list-valued flags swallow positional prompts.
+        p = subprocess.Popen(cmd, cwd=td / "worktree", stdin=subprocess.PIPE, stdout=out,
+                             stderr=errf, start_new_session=True, pass_fds=fds,
+                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        reply = LiveReply(log)
+        try:
+            p.stdin.write(("Task:\n" + brief).encode())
+            p.stdin.close()
+            # Qwen enforces its own limit; this is the backstop if it hangs on exit.
+            deadline = start + task["minutes"] * 60 + 90
+            while p.poll() is None:
+                if time.time() > deadline:
+                    raise subprocess.TimeoutExpired(cmd, task["minutes"] * 60)
+                if reply.update() > task.get("max_reply", MAX_REPLY):
+                    raise RunawayReply
+                time.sleep(1)
+            code = p.returncode
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, RunawayReply, BrokenPipeError) as e:
+            # Kept here because Qwen closes the reply off in the log when it is stopped.
+            task["cut_off"] = {"kind": reply.kind, "length": len(reply.text),
+                               "end": reply.text[-400:]}
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+            code = {subprocess.TimeoutExpired: 55, KeyboardInterrupt: "stopped",
+                    RunawayReply: "runaway"}.get(type(e), p.returncode)
+    task.update(exit_code=code, seconds=round(time.time() - start))
+    for e in events(log):
+        if e.get("session_id"):
+            task["session_id"] = e["session_id"]
+            break
+    save(td, task)
+    return code
+
+
+def events(log):
+    if not log.is_file():
+        return
+    for line in log.read_text(errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue  # a line still being written
+        if isinstance(e, dict):
+            yield e
+
+
+def overlaps(td, task, tree):
+    """Files in this patch that something else has also changed since the task began."""
+    repo, notes = Path(task["repo"]), []
+    names = lambda *a: set(git(repo, "diff", "--name-only", "-z", *a).decode(
+        errors="surrogateescape").split("\0")) - {""}
+    mine = names(task["base"], tree)
+    now = snapshot_tree(repo, td / "index-repo.tmp")
+    if both := mine & names(task["base"], now):
+        notes.append("the user's checkout: " + ", ".join(sorted(both)))
+    for other in sorted(td.parent.iterdir()):
+        if other == td or not (other / "task.json").is_file():
+            continue
+        o = load(other)
+        theirs = names(o["base"], snapshot_tree(
+            other / "worktree", td / "index-other.tmp", excluded(o)))
+        if both := mine & theirs:
+            notes.append(f"task {other.name} ({o['state']}): " + ", ".join(sorted(both)))
+    return notes
+
+
+def report(td):
+    task = load(td)
+    wt, n = td / "worktree", task.get("rounds", 0)
+    final, text, tools, denied, commands, used = None, "", 0, [], {}, 0
+    for e in events(td / f"round-{n}.jsonl"):
+        if e.get("type") == "result":
+            final = e
+        if e.get("type") == "assistant":
+            used += ((e.get("message") or {}).get("usage") or {}).get("total_tokens") or 0
+        content = (e.get("message") or {}).get("content")
+        for c in content if isinstance(content, list) else []:
+            if c.get("type") == "text" and e["type"] == "assistant":
+                text = c["text"]
+            elif c.get("type") == "tool_use":
+                tools += 1
+                if c["name"] == "run_shell_command":
+                    commands[c["id"]] = [c["input"].get("command", ""), "no result"]
+            elif c.get("type") == "tool_result" and c.get("tool_use_id") in commands:
+                timed_out = "Command timed out after" in str(c.get("content"))[:200]
+                commands[c["tool_use_id"]][1] = ("timed out" if timed_out else
+                                                 "error" if c.get("is_error") else "ran")
+    for d in (final or {}).get("permission_denials", []):
+        i = d.get("tool_input") or {}
+        target = i.get("command") or i.get("file_path") or i.get("path") or ""
+        denied.append(f"{d['tool_name']} {target}".strip())
+
+    tree = snapshot_tree(wt, td / "index.tmp", excluded(task))
+    patch = td / "changes.patch"
+    patch.write_bytes(git(wt, "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                          task["base"], tree))
+    stat = git(wt, "diff", "--stat", "--no-ext-diff", task["base"], tree).decode().rstrip()
+
+    running = task["state"] == "running"
+    if running:
+        try:
+            os.kill(task["pid"], 0)
+        except ProcessLookupError:
+            running, task["exit_code"] = False, "interrupted"
+    code = task.get("exit_code")
+    if code == "stopped":
+        status = "STOPPED on request"
+    elif running and task.get("waiting"):
+        status = "WAITING for a free slot on the model server (see queue)"
+    elif running and task.get("phase", "worker") != "worker":
+        status = f"RUNNING: {task['phase']}"
+    elif running:
+        status = "RUNNING"
+    elif code == 0 and final and not final.get("is_error"):
+        status = "FINISHED (worker's own claim; not verified)"
+    else:
+        status = f"INCOMPLETE: {EXIT_MEANING.get(code, code if isinstance(code, str) else f'exit {code}')}"
+
+    after = task.get("after") or {}
+    if not running and after:
+        bad = [n for n, x in after.items() if x["code"] != 0]
+        status = status.replace("worker's own claim; not verified", "checks "
+                                + (f"FAIL: {', '.join(bad)}" if bad else "pass; review the patch"))
+    print(f"status:   {status}")
+    seconds, so_far, began = task.get("seconds"), "", td / f"round-{n}.brief.md"
+    if running and task.get("phase", "worker") == "worker" and began.is_file():
+        seconds, so_far = round(time.time() - began.stat().st_mtime), " so far"
+    total = ((final or {}).get("usage") or {}).get("total_tokens") or used
+    print(f"task:     {td.name}, round {n}, {'?' if seconds is None else seconds}s, "
+          f"{tools} tool calls, {total} tokens{so_far}")
+    print(f"worktree: {wt}\npatch:    {patch}\nlog:      {td / f'round-{n}.jsonl'}")
+    print(f"\nchanges since the task began:\n{stat or '  (none)'}")
+    if task.get("checks"):
+        print("\nchecks run by this script, before and after the worker:")
+        for name, command in task["checks"].items():
+            print(f"  {name}: {describe((task.get('before') or {}).get(name))} -> "
+                  f"{describe(after.get(name))}   [{command[:120]}]")
+        print(f"  full output: {wt / CHECK_DIR}/<name>.log")
+    if notes := overlaps(td, task, tree):
+        print("\nWARNING, also changed since the task began by:\n"
+              + "\n".join(f"  {x}" for x in notes))
+    if commands:
+        print("\nshell commands ('ran' does not mean it passed):")
+        for c, outcome in commands.values():
+            print(f"  [{outcome}] {c[:200]}")
+    if denied:
+        print("\nrefused:\n" + "\n".join(f"  {d[:200]}" for d in denied))
+    log = td / f"round-{n}.jsonl"
+    reply = LiveReply(log)
+    cut = task.get("cut_off")
+    if running and log.is_file() and reply.update():
+        cut = {"kind": reply.kind, "length": len(reply.text), "end": reply.text[-400:]}
+    if cut and cut["length"]:
+        print(f"\n{'right now' if running else 'when it was stopped'}: {cut['kind']}, "
+              f"{cut['length']} characters into one reply (the limit is "
+              f"{task.get('max_reply', MAX_REPLY)}). It ends:\n  ...{cut['end']}")
+    print(f"\nworker's last message:\n{((final or {}).get('result') or text or '(none)')[:4000]}")
+    stderr = td / f"round-{n}.stderr"
+    if not running and code != 0 and stderr.is_file():
+        print(f"\nstderr:\n{stderr.read_text(errors='replace')[-1500:]}")
+    return 0 if status.startswith(("FINISHED", "RUNNING", "WAITING")) else 1
+
+
+def cmd_run(a, repo):
+    if not shutil.which("qwen"):
+        die("the qwen command is not on PATH")
+    brief = read_brief(a.brief)
+    allow_rules(a.allow)
+    td = task_dir(repo, a.name)
+    if td.exists():
+        die(f"task {a.name!r} already exists; use resume, clean, or another name")
+    check_paths(repo, "--link", a.link)
+    check_paths(repo, "--copy", a.copy)
+    profile = load_profile(repo)
+    extra = parse_checks(a.check)
+    checks = {**profile["checks"], **extra}
+    if a.only is not None:
+        if unknown := set(a.only) - set(checks):
+            die(f"no such check: {', '.join(sorted(unknown))}")
+        checks = {n: c for n, c in checks.items() if n in a.only or n in extra}
+    if unknown := set(a.expect_fail) - set(checks):
+        die(f"--expect-fail: no such check: {', '.join(sorted(unknown))}")
+    # A saved path can be missing in this particular checkout; that only costs speed.
+    links = list(dict.fromkeys(a.link + [p for p in profile["links"] if (repo / p).exists()]))
+    copies = list(dict.fromkeys(a.copy + [p for p in profile["copies"] if (repo / p).exists()]))
+    td.mkdir(parents=True)
+    base = snapshot_commit(repo, td / "index.tmp")
+    git(repo, "worktree", "add", "--detach", str(td / "worktree"), base)
+    for path in copies:
+        dst = td / "worktree" / path
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            # Copy-on-write where the filesystem has it, so a big cache costs little.
+            subprocess.run(["cp", "-a", "--reflink=auto", str(repo / path), str(dst)])
+    for link in links:
+        dst = td / "worktree" / link
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.symlink_to(repo / link)
+    task = dict(repo=str(repo), base=base, allow=a.allow, links=links, model=a.model,
+                minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, checks=checks,
+                state="running", pid=os.getpid())
+    save(td, task)
+    if checks:
+        write_checks(td, task)
+        if not a.no_baseline:
+            task["phase"] = "running the checks before the worker starts"
+            save(td, task)
+            task["before"] = run_checks(td, task)
+            # Stop here, while it has cost seconds, unless the failure is the task itself.
+            bad = {n: x for n, x in task["before"].items() if x["code"] != 0
+                   and (n not in a.expect_fail or x["code"] in (126, 127))}
+            if bad:
+                tails = "".join(
+                    f"\n--- {n}: {describe(x)}   [{checks[n]}]\n"
+                    + (td / "worktree" / CHECK_DIR / f"{n}.log").read_text(errors="replace")[-1500:]
+                    for n, x in bad.items())
+                git(repo, "worktree", "remove", "--force", str(td / "worktree"))
+                shutil.rmtree(td)
+                die("the worker was not started, because these checks fail already. Fix the "
+                    "code or the command, or pass --expect-fail NAME if the task is to make "
+                    f"it pass.{tails}")
+            brief += ("\n\n## The checks before you changed anything\n" + "\n".join(
+                f"- ./{CHECK_DIR}/{n}: {describe(x)}" for n, x in task["before"].items()))
+    execute(td, task, brief)
+    return report(td)
+
+
+def cmd_setup(a, repo):
+    profile = load_profile(repo)
+    profile["checks"].update(parse_checks(a.check))
+    check_paths(repo, "--copy", a.copy)
+    check_paths(repo, "--link", a.link)
+    for key, new in (("copies", a.copy), ("links", a.link)):
+        profile[key] = [p for p in dict.fromkeys(profile[key] + new) if p not in a.remove]
+    for name in a.remove:
+        profile["checks"].pop(name, None)
+    f = profile_path(repo)
+    if a.check or a.copy or a.link or a.remove:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(profile, indent=2))
+    print(f"profile for this repo and its worktrees: {f}")
+    for name, command in profile["checks"].items():
+        print(f"  check {name}: {command}")
+    for key, label in (("copies", "copy"), ("links", "link")):
+        for p in profile[key]:
+            print(f"  {label}  {p}")
+    if not profile["checks"]:
+        print("  no checks saved yet")
+
+
+def cmd_resume(a, repo):
+    td = task_dir(repo, a.name)
+    task = load(td)
+    if a.allow:
+        allow_rules(a.allow)
+        task["allow"] = list(dict.fromkeys(task["allow"] + a.allow))
+    task["minutes"] = a.minutes or task["minutes"]
+    execute(td, task, read_brief(a.brief), resume=True)
+    return report(td)
+
+
+def cmd_stop(a, repo):
+    td = task_dir(repo, a.name)
+    task = load(td)
+    if task["state"] != "running":
+        die("the task is not running")
+    try:
+        os.kill(task["pid"], signal.SIGTERM)
+        for _ in range(60):
+            time.sleep(0.5)
+            os.kill(task["pid"], 0)
+        die("it has not stopped after 30s")
+    except ProcessLookupError:
+        print("stopped; the worktree and patch are kept, so you can report, resume or clean")
+
+
+def cmd_clean(a, repo):
+    td = task_dir(repo, a.name)
+    task = load(td)
+    if task["state"] == "running":
+        try:
+            os.kill(task["pid"], 0)
+            die("the task is still running")
+        except ProcessLookupError:
+            pass
+    git(repo, "worktree", "remove", "--force", str(td / "worktree"))
+    shutil.rmtree(td)
+    print(f"removed {td}")
+
+
+def cmd_models(_a, _repo):
+    s = settings()
+    default, servers = (s.get("model") or {}).get("name"), {}
+    for entries in (s.get("modelProviders") or {}).values():
+        for m in entries:
+            url = m.get("baseUrl", "")
+            local = re.match(r"https?://(localhost|127\.0\.0\.1)[:/]", url)
+            if local and url not in servers:
+                try:
+                    with urllib.request.urlopen(url.rstrip("/") + "/models", timeout=5) as r:
+                        servers[url] = "server up" if r.status == 200 else f"HTTP {r.status}"
+                except OSError as e:
+                    servers[url] = f"SERVER NOT RESPONDING ({e})"
+            where = f"local, {servers[url]}" if local else "remote: code is sent to this host"
+            print(f"{'*' if m['id'] == default else ' '} {m['id']}  {url}  [{where}]")
+    print("* = default")
+
+
+def cmd_queue(a, _repo):
+    url = server_url(a.model)
+    if a.limit is not None:
+        if a.limit < 0:
+            die("the limit must be 0 (none) or more")
+        HOME.mkdir(parents=True, exist_ok=True)
+        f = HOME / "limits.json"
+        limits = json.loads(f.read_text()) if f.is_file() else {}
+        f.write_text(json.dumps({**limits, url: a.limit}, indent=2))
+    limit = server_limit(url)
+    print(f"{url or 'the default server'}: "
+          + (f"at most {limit} worker(s) at once" if limit else "no limit"))
+    for f in sorted(HOME.glob("*/*/task.json")):
+        t = json.loads(f.read_text())
+        if t.get("state") != "running" or not Path(f"/proc/{t.get('pid')}").exists():
+            continue
+        if server_url(t.get("model")) == url:
+            what = ("waiting " if t.get("waiting") else "active  "
+                    if t.get("phase", "worker") == "worker" else "checking")
+            print(f"  {what}  {f.parent.name}  in {t['repo']}")
+
+
+def read_brief(path):
+    text = sys.stdin.read() if path == "-" else Path(path).read_text()
+    return text if text.strip() else die("the brief is empty")
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def main():
+    # So that stopping this program also stops the worker it started.
+    signal.signal(signal.SIGTERM, interrupt)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=".", help="any path inside the repo (default: .)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("models", help="list configured models")
+    q = sub.add_parser("queue", help="show who is using the model server, or set the limit "
+                       "('checking' tasks are building or testing, not using the model)")
+    q.add_argument("--limit", type=int, help="workers at once on this server; 0 for no limit")
+    q.add_argument("--model", help="show the server of this model instead of the default")
+    st = sub.add_parser("setup", help="save or show how to build and test this repo")
+    st.add_argument("--remove", action="append", default=[], help="a check name or path to drop")
+    r = sub.add_parser("run", help="start a task and wait for it")
+    r.add_argument("--name", required=True)
+    for p in (st, r):
+        p.add_argument("--check", action="append", default=[], metavar="NAME=COMMAND",
+                       help="shell command run from the repo root; repeatable")
+        p.add_argument("--copy", action="append", default=[],
+                       help="ignored path to copy in, such as a build cache")
+        p.add_argument("--link", action="append", default=[],
+                       help="ignored path to symlink in read-only, such as node_modules")
+    r.add_argument("--only", action="append", help="use only this saved check; repeatable")
+    r.add_argument("--expect-fail", action="append", default=[], metavar="NAME",
+                   help="start even though this check fails at first; repeatable")
+    r.add_argument("--no-baseline", action="store_true",
+                   help="don't run the checks before the worker starts")
+    r.add_argument("--model")
+    r.add_argument("--max-turns", type=int, default=60)
+    r.add_argument("--max-reply", type=int, default=MAX_REPLY, metavar="CHARS",
+                   help="stop the worker if one reply grows past this (default: %(default)s)")
+    c = sub.add_parser("resume", help="send a follow-up to a finished task")
+    c.add_argument("name")
+    for p, minutes in ((r, 20), (c, None)):
+        p.add_argument("--brief", required=True, help="file with the instructions, or -")
+        p.add_argument("--allow", action="append", default=[],
+                       help="command prefix the worker may run; repeatable")
+        p.add_argument("--minutes", type=int, default=minutes)
+    for name in ("report", "stop", "clean"):
+        sub.add_parser(name).add_argument("name")
+    a = ap.parse_args()
+    if a.cmd in ("models", "queue"):
+        return {"models": cmd_models, "queue": cmd_queue}[a.cmd](a, None)
+    repo = repo_root(a.repo)
+    if a.cmd == "report":
+        return report(task_dir(repo, a.name))
+    return {"setup": cmd_setup, "run": cmd_run, "resume": cmd_resume, "stop": cmd_stop, "clean": cmd_clean}[a.cmd](a, repo)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
