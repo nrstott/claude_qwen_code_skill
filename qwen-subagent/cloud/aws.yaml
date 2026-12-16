@@ -1,0 +1,394 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One GPU machine that serves Qwen4 to the qwen-subagent skill. It accepts no incoming
+  connections and deletes itself when idle. Nothing left after that costs money.
+
+# Started and removed by scripts/qwen_cloud.py. Don't add anything that bills while no
+# machine is running, such as a NAT gateway, load balancer, Elastic IP or separate volume.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: g5.2xlarge
+    AllowedValues: [g5.2xlarge, g6.2xlarge, g7.2xlarge]
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+  Spot:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  ContextTokens:
+    Type: Number
+    Default: 250000
+    MinValue: 8192
+    MaxValue: 1048576
+  IdleMinutes:
+    Type: Number
+    Default: 20
+    MinValue: 5
+    MaxValue: 240
+  OffAt:
+    Type: String
+    Description: When AWS terminates the machine unless the machine pushes it back (UTC)
+    AllowedPattern: '\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d'
+  HardStop:
+    Type: Number
+    Description: Stop at this time even if busy, in seconds since 1970. 0 means never.
+    Default: 0
+    MinValue: 0
+  Boundary:
+    Type: String
+    Description: The qwen-gpu-boundary policy from aws-permissions.yaml, if the account has it
+    Default: ""
+  FlowLogBucket:
+    Type: String
+    Description: ARN of your own S3 bucket to record network connections in. Empty for none.
+    Default: ""
+    AllowedPattern: '(arn:aws[a-z-]*:s3:::[a-z0-9.-]{3,63}(/.*)?)?'
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id
+
+Conditions:
+  UseSpot: !Equals [!Ref Spot, "true"]
+  HasBoundary: !Not [!Equals [!Ref Boundary, ""]]
+  HasFlowLogs: !Not [!Equals [!Ref FlowLogBucket, ""]]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.83.0.0/24
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Ref AWS::StackName}]
+  # Addresses, ports and sizes of every connection, not what was sent.
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: HasFlowLogs
+    Properties:
+      ResourceType: VPC
+      ResourceId: !Ref Vpc
+      TrafficType: ALL
+      LogDestinationType: s3
+      LogDestination: !Ref FlowLogBucket
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Gateway
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.83.0.0/25
+      AvailabilityZone: !Ref AvailabilityZone
+      # Needed to reach the internet without a NAT gateway. Nothing can connect in.
+      MapPublicIpOnLaunch: true
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Gateway
+  SubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No incoming connections, outgoing HTTPS only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - Description: Downloads, Session Manager and the off switch
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  MachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [HasBoundary, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        # Not AmazonSSMManagedInstanceCore: that also lets the machine read every
+        # parameter in the account's Parameter Store.
+        - PolicyName: tunnel
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+        - PolicyName: push-back-off-switch
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: scheduler:UpdateSchedule
+                Resource: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-off
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt OffSwitchRole.Arn
+                Condition:
+                  StringEquals: {"iam:PassedToService": scheduler.amazonaws.com}
+  MachineProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref MachineRole]
+
+  OffSwitchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [HasBoundary, !Ref Boundary, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}
+  OffSwitchPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: terminate-this-machine
+      Roles: [!Ref OffSwitchRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: ec2:TerminateInstances
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Machine}
+  # AWS terminates the machine at this time. A working machine keeps pushing it back, so it
+  # only fires when the machine has frozen or its own timer has broken.
+  OffSwitch:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: OffSwitchPolicy
+    Properties:
+      Name: !Sub ${AWS::StackName}-off
+      ScheduleExpression: !Sub at(${OffAt})
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: !Sub arn:${AWS::Partition}:scheduler:::aws-sdk:ec2:terminateInstances
+        RoleArn: !GetAtt OffSwitchRole.Arn
+        Input: !Sub '{"InstanceIds":["${Machine}"]}'
+
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: {Arn: !GetAtt MachineProfile.Arn}
+        SecurityGroupIds: [!Ref SecurityGroup]
+        # Shutting down from inside deletes the machine and its disk.
+        InstanceInitiatedShutdownBehavior: terminate
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {DeleteOnTermination: true, Encrypted: true, VolumeType: gp3}
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1  # keeps the machine's role out of the container's reach
+        InstanceMarketOptions: !If
+          - UseSpot
+          - MarketType: spot
+            SpotOptions:
+              SpotInstanceType: one-time
+              InstanceInterruptionBehavior: terminate
+          - !Ref AWS::NoValue
+        UserData:
+          Fn::Base64:
+            Fn::Join:
+              - ""
+              - - !Sub |
+                  #!/bin/bash
+                  mkdir -p /var/lib/qwen
+                  cat > /var/lib/qwen/env <<'EOF'
+                  IDLE_MINUTES=${IdleMinutes}
+                  SETUP_MINUTES=40
+                  HARD_STOP=${HardStop}
+                  OFF_SWITCH=${AWS::StackName}-off
+                  OFF_ROLE=${OffSwitchRole.Arn}
+                  OFF_ACTION=arn:${AWS::Partition}:scheduler:::aws-sdk:ec2:terminateInstances
+                  CONTEXT=${ContextTokens}
+                  export AWS_DEFAULT_REGION=${AWS::Region}
+                  EOF
+                - |
+                  set -euo pipefail
+                  say() { echo "qwen: $*"; }
+                  finish() {
+                    code=$?
+                    [ "$code" = 0 ] && return
+                    say "SETUP FAILED (exit $code), deleting this machine"
+                    docker logs --tail 40 qwen 2>&1 || true
+                    sleep 20  # lets the message reach the console log
+                    systemctl poweroff
+                  }
+                  trap finish EXIT
+                  cd /var/lib/qwen
+                  . ./env
+                  date +%s > started
+
+                  # The timer comes first, so that nothing below can leave a machine running.
+                  cat > /usr/local/bin/qwen-watchdog <<'WATCHDOG'
+                  #!/bin/bash
+                  # Runs every minute. Deletes the machine when it is idle, and otherwise pushes
+                  # back the off switch in AWS. Anything unreadable counts as idle.
+                  dir=${QWEN_DIR:-/var/lib/qwen}
+                  . "$dir/env" || exit 1
+                  now=$(date +%s)
+                  number() {
+                    local n
+                    n=$(cat "$dir/$1" 2>/dev/null)
+                    [[ $n =~ ^[0-9]+$ ]] && echo "$n" || echo 0
+                  }
+                  stop() {
+                    echo "qwen: deleting this machine: $1"
+                    systemctl poweroff
+                    exit 0
+                  }
+                  if (( HARD_STOP > 0 && now >= HARD_STOP )); then
+                    stop "reached the --max-hours limit"
+                  fi
+                  if [ -e "$dir/ready" ]; then
+                    metrics=$(curl -sf -m 20 http://127.0.0.1:8080/metrics)
+                    busy=$(awk '$1 == "llamacpp:requests_processing" && $2 > 0' <<<"$metrics")
+                    count=$(awk '$1 ~ /^llamacpp:(prompt_tokens|tokens_predicted)_total$/' <<<"$metrics")
+                    if [ -n "$busy" ] || { [ -n "$count" ] && [ "$count" != "$(cat "$dir/count" 2>/dev/null)" ]; }; then
+                      echo "$now" > "$dir/active"
+                      echo "$count" > "$dir/count"
+                    fi
+                    if (( now - $(number active) >= IDLE_MINUTES * 60 )); then
+                      stop "no requests for $IDLE_MINUTES minutes"
+                    fi
+                  elif (( now - $(number started) >= SETUP_MINUTES * 60 )); then
+                    stop "setup took over $SETUP_MINUTES minutes"
+                  fi
+                  if (( now - $(number pushed) >= 300 )); then
+                    off=$(( now + 3600 ))
+                    if (( HARD_STOP > 0 && off > HARD_STOP )); then off=$HARD_STOP; fi
+                    if timeout 45 aws scheduler update-schedule --name "$OFF_SWITCH" \
+                        --schedule-expression "at($(date -u -d "@$off" +%Y-%m-%dT%H:%M:%S))" \
+                        --flexible-time-window Mode=OFF --target "file://$dir/target.json" >/dev/null; then
+                      echo "$now" > "$dir/pushed"
+                    else
+                      echo "qwen: could not push back the off switch, will try again"
+                    fi
+                  fi
+                  WATCHDOG
+                  chmod 755 /usr/local/bin/qwen-watchdog
+                  cat > /etc/systemd/system/qwen-watchdog.service <<'EOF'
+                  [Service]
+                  Type=oneshot
+                  ExecStart=/usr/local/bin/qwen-watchdog
+                  TimeoutStartSec=120
+                  StandardOutput=journal+console
+                  StandardError=journal+console
+                  EOF
+                  cat > /etc/systemd/system/qwen-watchdog.timer <<'EOF'
+                  [Timer]
+                  OnBootSec=60
+                  OnUnitInactiveSec=60
+                  AccuracySec=5
+                  [Install]
+                  WantedBy=timers.target
+                  EOF
+                  systemctl daemon-reload
+                  systemctl enable --now qwen-watchdog.timer
+
+                  token=$(curl -sf -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
+                  id=$(curl -sf -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+                  cat > target.json <<EOF
+                  {"Arn": "$OFF_ACTION", "RoleArn": "$OFF_ROLE", "Input": "{\"InstanceIds\":[\"$id\"]}"}
+                  EOF
+
+                  say "preparing the local disk"
+                  models=/opt/dlami/nvme
+                  for _ in {1..12}; do mountpoint -q $models && break; sleep 5; done
+                  if ! mountpoint -q $models; then
+                    disk=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+                    [ -n "$disk" ] || { say "found no local disk"; exit 1; }
+                    models=/mnt/models
+                    mkdir -p $models
+                    mkfs.xfs -f "$disk"
+                    mount "$disk" $models
+                  fi
+
+                  say "downloading the model and llama.cpp"
+                  image=ghcr.io/ggml-org/llama.cpp:server-cuda-v1.1.1@sha256:e401af28fa80f68225d6190cec7e7d4c2743bb14cbfa0ec201a36abf12a4a620
+                  base=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL
+                  fetch() {
+                    curl -sSfL --retry 8 --retry-all-errors -C - -o "$models/$1" "$base/$1"
+                    echo "$2  $models/$1" | sha256sum -c -
+                  }
+                  first=Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf
+                  second=Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf
+                  docker pull -q "$image" & pull=$!
+                  fetch $first 8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810 & one=$!
+                  fetch $second 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 & two=$!
+                  wait $pull
+                  wait $one
+                  wait $two
+
+                  say "loading the model"
+                  # The n-gram table stays in RAM; everything else goes on the GPU.
+                  docker run -d --name qwen --gpus all --restart on-failure:3 \
+                    --cap-drop ALL --security-opt no-new-privileges \
+                    -p 127.0.0.1:8080:8080 -v "$models:/models:ro" "$image" \
+                    --model "/models/$first" --alias qwen4-35b-a3b-aws \
+                    --host 0.0.0.0 --port 8080 --metrics --no-ui --parallel 1 \
+                    --ctx-size "$CONTEXT" --cache-type-k q8_0 --cache-type-v q8_0 \
+                    --n-gpu-layers 99 --flash-attn on \
+                    --override-tensor per_layer_token_embd=CPU --lazy-mode off \
+                    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+                  until curl -sf -m 5 http://127.0.0.1:8080/health >/dev/null; do
+                    if [ "$(docker inspect -f '{{.State.Status}}' qwen)" = exited ]; then
+                      say "llama.cpp stopped"
+                      exit 1
+                    fi
+                    sleep 3
+                  done
+                  date +%s > active
+                  touch ready
+                  say "READY after $(( $(date +%s) - $(cat started) )) seconds"
+                  nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader
+
+  Machine:
+    Type: AWS::EC2::Instance
+    DependsOn: [Route, SubnetRoute]
+    Properties:
+      SubnetId: !Ref Subnet
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Launch
+        Version: !GetAtt Launch.LatestVersionNumber
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        # Makes the machine wait for the flow log, when there is one.
+        - {Key: FlowLog, Value: !If [HasFlowLogs, !Ref FlowLog, none]}
+
+Outputs:
+  InstanceId:
+    Value: !Ref Machine
+  OffSwitch:
+    Value: !Ref OffSwitch
