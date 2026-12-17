@@ -141,24 +141,26 @@ The machine image is not pinned, so that it gets security updates.
 - [x] Write `qwen_cloud.py` and its tests
 - [x] Update the label, skill instructions and README
 - [x] Independent review, and fixes for what it found
-- [ ] Test on AWS (needs approval; should cost a few dollars at most)
+- [x] First test on AWS: start, use, reconnect and `down` (2026-12-17, about $1)
+- [ ] Make a zone without machines fail in seconds instead of 6 minutes
+- [ ] Trigger every automatic shutdown on AWS (needs approval)
 - [ ] Repeat the test as a user with only the `qwen-gpu-user` policy, and fix what it lacks
 - [ ] Merge and push (needs approval)
 
 ## What the AWS test must answer
 
-Until then, these are estimates or assumptions:
+The first test on AWS, as an administrator with a `g5.2xlarge` on demand in us-east-1, answered most of them:
 
-| Question | Current belief |
+| Question | Answer, or current belief |
 |---|---|
-| Does 250k context fit in 24 GB? | Only just, with an 8-bit context cache. Otherwise use 128k, or `g7.2xlarge` (32 GB, $2.52/hour) |
-| How fast is it? | About 80 tokens/s, scaled from a published RTX 3090 result |
-| How long does a start take? | 4 to 8 minutes |
-| Does this llama.cpp version run this file well on an A10G? | Expected, not tried |
-| Does every shutdown layer work? | Each one must be triggered for real, including the AWS schedule with the machine's own timers turned off. A request longer than the idle limit must not be cut off |
-| Does the tunnel survive one long reply? | Unknown. Session Manager closes a session after 20 minutes without input from the laptop, and a reply of 100,000 tokens takes about that long |
-| Is the `qwen-gpu-user` policy enough? | It passes AWS's policy simulator. Whether CloudFormation tags each new part in time for the next step can only be seen for real |
-| Do flow logs start with that policy? | Expected when the bucket's policy is already in place |
+| Does 250k context fit in 24 GB? | **Yes**, with about 600 MB to spare. With 234,549 tokens loaded it found a number hidden a third of the way in |
+| How fast is it? | **86 tokens/s** on a short prompt, 50 after 120k tokens and 35 after 235k. It reads 2,200 to 2,600 tokens/s |
+| How long does a start take? | **5 minutes** from launch to ready. Each zone without a free machine added about 6 minutes: three did, so the first start took 26 |
+| Does this llama.cpp version run this file well on an A10G? | **Yes**, including tool calls and a small coding task through the skill |
+| Does every shutdown layer work? | Not tested yet. Each one must be triggered for real, including the AWS schedule with the machine's own timers turned off. A request longer than the idle limit must not be cut off |
+| Does the tunnel survive one long reply? | **Yes**, when it streams: 135,000 tokens over 36 minutes, without a break. A reply that doesn't stream for over 20 minutes wasn't tried |
+| Is the `qwen-gpu-user` policy enough? | Not tested yet. It passes AWS's policy simulator. Whether CloudFormation tags each new part in time for the next step can only be seen for real |
+| Do flow logs start with that policy? | **Yes** as an administrator, with the bucket's policy already in place |
 
 ## Not in this version
 

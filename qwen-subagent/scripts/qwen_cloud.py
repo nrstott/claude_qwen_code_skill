@@ -1088,10 +1088,12 @@ def print_settings_entry():
                                   "streamIdleTimeoutMs": 600000,
                                   "extra_body": {"max_tokens": 100000}}}
     f = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen")) / "settings.json"
-    print(f"To use it from Qwen Code, add this under modelProviders.openai in {f} "
+    print(f"To use it from Qwen Code, merge this into {f} "
           f"(this program never edits that file):")
+    # Without the auth type, Qwen Code refuses to start in a fresh setup.
     print(json.dumps({"modelProviders": {"openai": [entry]},
-                      "env": {"QWEN_CLOUD_API_KEY": "unused"}}, indent=2))
+                      "env": {"QWEN_CLOUD_API_KEY": "unused"},
+                      "security": {"auth": {"selectedType": "openai"}}}, indent=2))
 
 
 def cmd_connect(a):

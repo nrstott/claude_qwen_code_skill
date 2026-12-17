@@ -1421,7 +1421,9 @@ class UpConfirmedTest(Base):
                          f'"baseUrl": "http://127.0.0.1:{port}/v1"',
                          '"contextWindowSize": 250000', '"timeout": 600000',
                          '"streamIdleTimeoutMs": 600000', '"max_tokens": 100000',
-                         '"QWEN_CLOUD_API_KEY": "unused"'):
+                         '"QWEN_CLOUD_API_KEY": "unused"',
+                         # A fresh Qwen Code refuses to start without it.
+                         '"selectedType": "openai"'):
             self.assertIn(fragment, p.stdout)
 
         # The state was saved before creating anything; the settings file was not touched.
@@ -1490,7 +1492,7 @@ class UpConfirmedTest(Base):
         p = self.run_cloud("up", "--yes", "--region", "us-east-1", QWEN_HOME=qhome, **over)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertIn("The machine is ready", p.stdout)
-        self.assertNotIn("add this under modelProviders.openai", p.stdout)
+        self.assertNotIn("QWEN_CLOUD_API_KEY", p.stdout)
 
     def test_up_yes_warns_and_continues_when_the_boundary_check_is_denied(self):
         over = self.tunnel_port()
