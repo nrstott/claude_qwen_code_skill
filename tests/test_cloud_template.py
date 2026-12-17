@@ -338,8 +338,9 @@ class Permissions(unittest.TestCase):
             self.assertIn(action, boundary)
 
     def test_the_rest_of_ec2_only_works_through_the_stack(self):
-        direct = {"ec2:DescribeInstances", "ec2:DescribeInstanceTypeOfferings",
-                  "ec2:DescribeSpotPriceHistory", "ec2:GetConsoleOutput", "ec2:TerminateInstances"}
+        direct = {"ec2:DescribeAvailabilityZones", "ec2:DescribeInstances",
+                  "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSpotPriceHistory",
+                  "ec2:GetSpotPlacementScores", "ec2:GetConsoleOutput", "ec2:TerminateInstances"}
         user = PERMISSIONS[PERMISSIONS.index("  User:"):]
         for sid in re.findall(r"- Sid: (\w+)", user):
             text = self.statement(sid)

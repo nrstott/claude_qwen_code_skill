@@ -110,6 +110,18 @@ def fail(msg):
     sys.exit(1)
 
 
+def az_id(zone):
+    """A stable made-up ZoneId for a zone name; FAKE_AWS_ZONE_IDS (name -> id) can
+    override any one of them, so the two calls that need ids always agree."""
+    try:
+        ids = json.loads(os.environ.get("FAKE_AWS_ZONE_IDS", "") or "{}")
+    except ValueError:
+        fail("FAKE_AWS_ZONE_IDS is not valid JSON")
+    if zone in ids:
+        return str(ids[zone])
+    return f"use1-az{ord(zone[-1]) - 96}"  # us-east-1a -> use1-az1, and so on
+
+
 def stack_name(arg):
     # A stack is named by its plain name or by its ARN; both mean the same stack.
     if arg.startswith("arn:"):
@@ -199,6 +211,40 @@ elif svc == "ec2":
     elif sub == "describe-instance-type-offerings":
         zones = [z for z in os.environ.get("FAKE_AWS_ZONES", "us-east-1b,us-east-1a").split(",") if z]
         print(json.dumps({"InstanceTypeOfferings": [{"Location": z} for z in zones]}))
+    elif sub == "get-spot-placement-scores":
+        # Real field names; the fake answers from FAKE_AWS_SCORES, a JSON object of
+        # zone name -> score. With nothing set AWS scores no zone and `up` keeps its
+        # order. FAKE_AWS_SCORES_SHAPE prints an answer of the wrong shape instead.
+        if ((opts("--target-capacity") or [""])[0] != "1"
+                or "--single-availability-zone" not in argv
+                or len(opts("--instance-types")) != 1):
+            fail("get-spot-placement-scores needs --target-capacity 1, one instance "
+                 "type and --single-availability-zone")
+        if (opts("--region-names") or [None])[0] != region:
+            fail(f"get-spot-placement-scores was asked about {opts('--region-names')}, "
+                 f"not {region}")
+        shape = os.environ.get("FAKE_AWS_SCORES_SHAPE", "")
+        if shape:
+            print(shape)
+        else:
+            try:
+                wanted = json.loads(os.environ.get("FAKE_AWS_SCORES", "") or "{}")
+            except ValueError:
+                fail("FAKE_AWS_SCORES is not valid JSON")
+            print(json.dumps({"SpotPlacementScores": [
+                {"Region": region, "AvailabilityZoneId": az_id(z), "Score": s}
+                for z, s in wanted.items()]}))
+    elif sub == "describe-availability-zones":
+        # The scores use zone ids, not names; FAKE_AWS_AZONES_SHAPE prints an answer of
+        # the wrong shape instead.
+        shape = os.environ.get("FAKE_AWS_AZONES_SHAPE", "")
+        if shape:
+            print(shape)
+        else:
+            print(json.dumps({"AvailabilityZones": [
+                {"ZoneName": f"{region}{letter}", "ZoneId": az_id(f"{region}{letter}"),
+                 "RegionName": region, "ZoneType": "availability-zone"}
+                for letter in ("a", "b", "c", "d", "e")]}))
     elif sub == "get-console-output":
         print(json.dumps({"InstanceId": (opts("--instance-id") or [""])[0],
                           "Timestamp": "2026-12-15T03:05:00Z",
@@ -1515,9 +1561,10 @@ class UpConfirmedTest(Base):
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
         self.assertEqual(zones, ["us-east-1a", "us-east-1b"])
-        self.assertIn("the A10Gs are gone (fake)", p.stdout)  # the earliest event's reason
+        # The short line says what matters here; AWS's own long message is not printed.
+        self.assertIn("us-east-1a has no free g5.2xlarge; trying another zone", p.stdout)
+        self.assertNotIn("the A10Gs are gone (fake)", p.stdout)
         self.assertNotIn("a later duplicate failure", p.stdout)
-        self.assertIn("trying another zone", p.stdout)
         self.assertIn("The machine is ready", p.stdout)
 
     def test_another_failure_does_not_try_the_next_zone(self):
@@ -1586,7 +1633,12 @@ class UpConfirmedTest(Base):
                            QWEN_CLOUD_PORT=free_port(), FAKE_AWS_ZONES="us-east-1a",
                            FAKE_AWS_ZONE_FAIL="us-east-1a")
         self.assertEqual(p.returncode, 1)
+        # The last zone's short line has no "; trying another zone" tail ...
+        self.assertIn("us-east-1a has no free g5.2xlarge\n", p.stdout)
+        self.assertNotIn("trying another zone", p.stdout)
+        # ... and the final error keeps AWS's own reason.
         self.assertIn("no zone could start g5.2xlarge in us-east-1", p.stderr)
+        self.assertIn("InsufficientInstanceCapacity: no capacity (fake)", p.stderr)
         self.assertNotIn("costing money", p.stderr)
 
     def test_a_dead_tunnel_is_started_again_until_the_wait_gives_up(self):
@@ -1752,6 +1804,92 @@ class UpConfirmedTest(Base):
                 self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
                 zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
                 self.assertEqual(zones, ["us-east-1a", "us-east-1b"])
+
+    def test_on_demand_tries_the_zone_most_likely_to_have_a_machine_first(self):
+        over = self.tunnel_port()
+        p = self.run_cloud("up", "--yes", "--region", "us-east-1",
+                           FAKE_AWS_SCORES='{"us-east-1b": 9, "us-east-1a": 3}', **over)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        # The machine lands in the best-scored zone; without scores it would have gone
+        # to us-east-1a, the first by name.
+        zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
+        self.assertEqual(zones, ["us-east-1b"])
+
+    def test_equal_scores_keep_the_order_the_zones_came_in(self):
+        over = self.tunnel_port()
+        p = self.run_cloud("up", "--yes", "--region", "us-east-1",
+                           FAKE_AWS_SCORES='{"us-east-1b": 6, "us-east-1a": 6}', **over)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
+        self.assertEqual(zones, ["us-east-1a"])
+
+    def test_a_zone_without_a_score_goes_last_but_is_still_tried(self):
+        over = self.tunnel_port()
+        # us-east-1b scores best but runs out of capacity; the zone AWS scored nothing
+        # for goes last and must still be tried.
+        p = self.run_cloud("up", "--yes", "--region", "us-east-1",
+                           FAKE_AWS_SCORES='{"us-east-1b": 9}',
+                           FAKE_AWS_ZONE_FAIL="us-east-1b", **over)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
+        self.assertEqual(zones, ["us-east-1b", "us-east-1a"])
+
+    def test_spot_orders_kept_zones_by_score_and_never_tries_a_dropped_one(self):
+        over = self.tunnel_port()
+        history = json.dumps([
+            {"AvailabilityZone": "us-east-1a", "SpotPrice": "0.50",
+             "Timestamp": "2026-12-15T02:00:00Z"},
+            {"AvailabilityZone": "us-east-1b", "SpotPrice": "0.60",
+             "Timestamp": "2026-12-15T02:00:00Z"},
+            {"AvailabilityZone": "us-east-1c", "SpotPrice": "2.00",  # more than 1.5x $0.50
+             "Timestamp": "2026-12-15T02:00:00Z"}])
+        p = self.run_cloud("up", "--yes", "--spot", "--region", "us-east-1",
+                           FAKE_AWS_ZONES="us-east-1a,us-east-1b,us-east-1c",
+                           FAKE_AWS_SPOT_HISTORY=history,
+                           # The dear zone scores best and must still never be tried.
+                           FAKE_AWS_SCORES='{"us-east-1c": 10, "us-east-1a": 3, '
+                                           '"us-east-1b": 9}',
+                           FAKE_AWS_ZONE_FAIL="us-east-1b", **over)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        # The kept zones are tried by score — not cheapest first: us-east-1a is the
+        # cheapest but scores lowest, so it goes second.
+        zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
+        self.assertEqual(zones, ["us-east-1b", "us-east-1a"])
+        # The price range is still the lowest and highest of the zones tried ...
+        self.assertIn("$0.50 to $0.60 per hour, depending on the zone; "
+                      "the zone most likely to have a machine is tried first", p.stdout)
+        # ... even though the dearest kept zone (us-east-1b at $0.60) goes first.
+        self.assertIn("Creating the stack qwen-gpu in us-east-1b at $0.60 per hour ...",
+                      p.stdout)
+        # The dropped zone is named with its price, and its best score changes nothing.
+        self.assertIn("left out (more than 1.5 times the cheapest): us-east-1c at "
+                      "$2.00 per hour", p.stdout)
+
+    def test_a_failed_or_wrong_shaped_score_call_keeps_the_zone_order(self):
+        # The score lookup is a hint only: when either call fails or its answer isn't as
+        # expected, `up` carries on in the old order, prints nothing about it and exits 0.
+        # Each case carries scores that would have tried us-east-1b first, so the old
+        # order below only survives when the hint really was dropped.
+        reorder = {"FAKE_AWS_SCORES": '{"us-east-1b": 9}'}
+        cases = [
+            ("the scores call fails", {**reorder, "FAKE_AWS_FAIL": "get-spot-placement-scores"}),
+            ("the zone-list call fails", {**reorder, "FAKE_AWS_FAIL": "describe-availability-zones"}),
+            ("a wrong-shaped scores answer", {
+                **reorder, "FAKE_AWS_SCORES_SHAPE": '{"SpotPlacementScores": [{"Nope": 1}]}'}),
+            ("a wrong-shaped zone-list answer", {
+                **reorder, "FAKE_AWS_AZONES_SHAPE": '{"AvailabilityZones": [{"Nope": 1}]}'}),
+        ]
+        for what, over in cases:
+            with self.subTest(what=what):
+                self.log_path.unlink(missing_ok=True)  # one clean call log per case
+                self.save_fake_state({"instances": [], "stacks": {}})
+                p = self.run_cloud("up", "--yes", "--region", "us-east-1", **over,
+                                   **self.tunnel_port())
+                self.assertEqual(p.returncode, 0, f"{what}: {p.stderr + p.stdout}")
+                zones = [self.params_of(c)["AvailabilityZone"]
+                         for c in self.create_calls()]
+                self.assertEqual(zones, ["us-east-1a"], f"{what} changed the order: {zones}")
+                self.assertIn("The machine is ready", p.stdout)
 
     def test_up_yes_refuses_to_delete_a_stack_that_is_being_created(self):
         over = self.tunnel_port()

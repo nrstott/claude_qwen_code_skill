@@ -61,9 +61,11 @@ Resources:
           - Sid: Look
             Effect: Allow
             Action:
+              - ec2:DescribeAvailabilityZones
               - ec2:DescribeInstances
               - ec2:DescribeInstanceTypeOfferings
               - ec2:DescribeSpotPriceHistory
+              - ec2:GetSpotPlacementScores
               - pricing:GetProducts
               - servicequotas:GetServiceQuota
               - ssm:DescribeInstanceInformation

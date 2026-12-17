@@ -632,15 +632,17 @@ def cmd_up(a):
     check_quota(profile, region, a.spot)
 
     zones = offerings_zones(profile, region, a.type)
-    price, high, order, dropped, by_zone = prices_and_order(
+    price, high, order, dropped, by_zone, scored = prices_and_order(
         profile, region, a.type, a.spot, zones)
 
     print(f"machine:  {a.type} in {region}, {'spot' if a.spot else 'on demand'}")
     if price is None:
         print("price:    unknown — the price lookup failed; it could cost more or less")
     elif high is not None and high != price:  # the zones that will be tried differ in price
+        tail = ("the zone most likely to have a machine is tried first" if scored
+                else "the cheapest is tried first")
         print(f"price:    ${price:.2f} to ${high:.2f} per hour, depending on the zone; "
-              f"the cheapest is tried first")
+              f"{tail}")
     else:
         print(f"price:    ${price:.2f} per hour; about ${price * 24:.2f} per 24 hours")
     if dropped:
@@ -798,25 +800,59 @@ def offerings_zones(profile, region, itype):
     return zones
 
 
+def by_score(profile, region, itype, zones):
+    """The same zones ordered by AWS's spot placement score (1 to 10), highest first.
+
+    Returns (ordered_zones, used). The sort is stable: equal scores keep the order they
+    came in and a zone without a score goes last; no zone is dropped or added. This is
+    only a hint — when either read-only call fails or its answer isn't as expected, the
+    old order comes back with `used` False, so `up` never fails because of this."""
+    try:
+        scores_out = aws("ec2", "get-spot-placement-scores", "--target-capacity", "1",
+                         "--instance-types", itype, "--single-availability-zone",
+                         "--region-names", region, profile=profile, region=region)
+        azones_out = aws("ec2", "describe-availability-zones",
+                         profile=profile, region=region)
+        names = {e["ZoneId"]: e["ZoneName"] for e in azones_out["AvailabilityZones"]}
+        scores = {}  # zone name -> score; the scores answer uses zone ids, not names
+        for e in scores_out["SpotPlacementScores"]:
+            scores[names[e["AvailabilityZoneId"]]] = float(e["Score"])
+    except (AwsError, ValueError, KeyError, TypeError):
+        return zones, False
+
+    def rank(zone):  # stable: equal scores keep the order they came in
+        score = scores.get(zone)
+        return (score is None, -(score if score is not None else 0))
+
+    ordered = sorted(zones, key=rank)
+    used = any(scores.get(zone) is not None for zone in zones)
+    return ordered, used
+
+
 def prices_and_order(profile, region, itype, spot, zones):
     """Step 7: the hourly price of each zone that will be tried, in the order to try them.
 
-    Returns (price, high, order, dropped, by_zone). Spot zones costing more than 1.5 times
-    the cheapest are left out before anything is created; exactly 1.5 times stays in.
-    `price` and `high` are the cheapest and dearest prices among the kept zones, `dropped`
-    lists (price, zone) pairs left out, and `by_zone` maps a kept zone to its price when
-    known. On demand, or when the lookup fails, everything is as before: one price (or
-    None), every zone in its order, nothing dropped."""
+    Returns (price, high, order, dropped, by_zone, scored). Spot zones costing more than
+    1.5 times the cheapest are left out before anything is created; exactly 1.5 times
+    stays in, and the kept zones are then ordered by spot placement score (`scored` says
+    whether that hint could be fetched); equal scores keep cheapest first. `price` and
+    `high` are the lowest and highest prices among the zones that will be tried, whatever
+    their order; `dropped` lists (price, zone) pairs left out, and `by_zone` maps a kept
+    zone to its price when known. On demand everything is as before: one price (or None),
+    every zone in score order (unchanged when the hint could not be fetched), nothing
+    dropped."""
     if not spot:
-        return on_demand_price(profile, region, itype), None, zones, [], {}
+        order, scored = by_score(profile, region, itype, zones)
+        return on_demand_price(profile, region, itype), None, order, [], {}, scored
     prices = spot_prices(profile, region, itype)
     if not prices:
-        return None, None, zones, [], {}  # cheapest first is all we lose; price stays unknown
+        # Cheapest first is all we lose; price stays unknown.
+        return None, None, zones, [], {}, False
     limit = prices[0][0] * 1.5 + 1e-9  # a hair of slack for binary floating point
     kept = [(p, z) for p, z in prices if p <= limit]
     dropped = [pair for pair in prices if pair not in kept]  # zones are unique here
-    return (kept[0][0], kept[-1][0], [z for _, z in kept], dropped,
-            {z: p for p, z in kept})
+    order, scored = by_score(profile, region, itype, [z for _, z in kept])
+    return (kept[0][0], kept[-1][0], order, dropped, {z: p for p, z in kept}, scored)
 
 
 def up_confirmed(a, profile, region, account, partition, order, dropped, by_zone):
@@ -901,7 +937,7 @@ def create_machine(a, profile, region, order, boundary, dropped, by_zone):
     `dropped` and `by_zone` come from prices_and_order: they only matter for spot, where
     dearer zones were left out and each kept zone has a known price."""
     last = ""
-    for zone in order:
+    for i, zone in enumerate(order):
         # Every value is a string, computed freshly for this attempt.
         now = datetime.now(timezone.utc)
         hard_stop = int((now + timedelta(hours=a.max_hours)).timestamp()) \
@@ -942,7 +978,10 @@ def create_machine(a, profile, region, order, boundary, dropped, by_zone):
         capacity = any(w in low for w in ("insufficientinstancecapacity", "unsupported",
                                           "do not have sufficient", "no spot capacity"))
         if capacity and status == "DELETE_COMPLETE":
-            print(f"{zone} could not start this machine ({last}); trying another zone")
+            # AWS's own message runs to hundreds of characters; `last` keeps its reason
+            # for the final error below, so only the short line is printed here.
+            tail = "; trying another zone" if i + 1 < len(order) else ""
+            print(f"{zone} has no free {a.type}{tail}")
             continue
         message = f"the stack {STACK} failed with {status}: {last}"
         if status != "DELETE_COMPLETE":

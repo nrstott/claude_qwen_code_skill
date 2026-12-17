@@ -18,6 +18,7 @@ large bill.
 | Model | Unsloth `UD-Q3_K_XL` GGUF of Qwen4-35B-A3B | The file already used locally |
 | Server | llama.cpp | vLLM calls its GGUF support highly experimental, and it can't load this two-part file as is |
 | Machine | `g5.2xlarge` (A10G 24 GB, 32 GB RAM) | $1.21/hour on demand in us-east-1 |
+| Full zones | Try the zone with the best placement score first | A failed stack takes AWS over 2 minutes to clean up, so a full zone can't fail fast. A fleet across all zones would start machines without the stack's tag, which the permissions and the off switch rely on. A capacity reservation is one more thing that bills, and some companies block it |
 | Saved disks | None | Nothing is left to bill for; every start downloads the model again |
 | Spot | Opt-in (`--spot`) | The price moves and differs by zone (about $0.90/hour on 2026-12-16), and AWS can take the machine back mid-task |
 
@@ -142,7 +143,7 @@ The machine image is not pinned, so that it gets security updates.
 - [x] Update the label, skill instructions and README
 - [x] Independent review, and fixes for what it found
 - [x] First test on AWS: start, use, reconnect and `down` (2026-12-17, about $1)
-- [ ] Make a zone without machines fail in seconds instead of 6 minutes
+- [x] Try the zones most likely to have a machine first, by AWS's placement score
 - [ ] Trigger every automatic shutdown on AWS (needs approval)
 - [ ] Repeat the test as a user with only the `qwen-gpu-user` policy, and fix what it lacks
 - [ ] Merge and push (needs approval)
