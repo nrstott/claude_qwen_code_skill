@@ -147,7 +147,7 @@ The machine image is not pinned, so that it gets security updates.
 - [x] Trigger the automatic shutdowns on AWS: idle, off switch and failed setup (2026-12-17, about $1)
 - [x] See the machine's own `--max-hours` limit work (2026-12-17)
 - [x] Repeat the test as a user with only the `qwen-gpu-user` policy, on a spot `g7.2xlarge` (2026-12-17, under $1); it lacked nothing
-- [ ] Merge and push (needs approval)
+- [x] Merge and push (2026-12-18)
 
 ## What the AWS test must answer
 

@@ -64,7 +64,37 @@ are up.
 ## Optional: no GPU? Rent one on AWS
 
 If your computer can't run Qwen, `qwen_cloud.py` can start a GPU machine in your own AWS
-account that serves Qwen4 35B (Unsloth's `UD-Q3_K_XL` file, with llama.cpp):
+account that serves Qwen4 35B (Unsloth's `UD-Q3_K_XL` file, with llama.cpp). You pay AWS by
+the hour while it runs, and nothing when it is gone.
+
+**Set up once.**
+
+1. Install [Qwen Code](https://github.com/QwenLM/qwen-code), which gives you the `qwen`
+   command, and this skill as above. You don't need a model yet.
+2. Install the AWS CLI v2 and its
+   [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
+   and sign in to the account that will pay, for example with `aws sso login`.
+3. Ask AWS for GPU quota: at least 8 vCPUs of "Running On-Demand G and VT instances", in the
+   Service Quotas console or with the command below. New accounts often start at 0, and
+   approval can take days. With `--spot` it is "All G and VT Spot Instance Requests"
+   (`L-3819A6DF`) instead. 8 is enough for one machine, but AWS goes on counting a removed one
+   for 10 minutes or more, so starting again right after `down` can fail.
+
+   ```bash
+   aws service-quotas request-service-quota-increase --service-code ec2 \
+     --quota-code L-DB2E81BA --desired-value 8
+   ```
+
+4. If you aren't an administrator of the account, ask one to run this once and attach the
+   `qwen-gpu-user` policy it creates to your user or role:
+
+   ```bash
+   aws cloudformation deploy --stack-name qwen-gpu-permissions \
+     --capabilities CAPABILITY_NAMED_IAM \
+     --template-file qwen-subagent/cloud/aws-permissions.yaml
+   ```
+
+**Each time you want to work.**
 
 ```bash
 aws sso login                                      # or however you sign in to AWS
@@ -73,10 +103,19 @@ python3 qwen-subagent/scripts/qwen_cloud.py up --yes
 python3 qwen-subagent/scripts/qwen_cloud.py down   # removes it and confirms it is gone
 ```
 
+1. Run `up`. It checks the steps above, says what is missing and shows the price.
+2. Run `up --yes`. The machine is ready about 6 minutes after AWS has one free; each zone
+   that is full adds about 6 more.
+3. The first time, `up --yes` prints an entry for `~/.qwen/settings.json`. Add it to that file,
+   or save it as the file if you have none. It adds the model `qwen4-35b-a3b-aws`.
+4. Ask Claude as usual, and say to use the AWS model: "Use Qwen on AWS to add CSV export, with
+   tests." Claude runs the task with `--model qwen4-35b-a3b-aws`. You can also ask Claude to
+   start and remove the machine; it shows you the price and waits for your yes.
+5. Run `down` when you are done, or let the machine delete itself after 20 idle minutes.
+
 `status` shows whether it is busy and the cost so far, and `logs` shows the startup log.
 `connect` reopens the tunnel, which closes when your laptop sleeps and, by AWS's default, after
-20 minutes without use. The machine doesn't stop when the tunnel does. The first `up --yes` prints an entry to add to
-`~/.qwen/settings.json`; after that, tasks use it with `--model qwen4-35b-a3b-aws`.
+20 minutes without use. The machine doesn't stop when the tunnel does.
 
 **Cost.** The default `g5.2xlarge` is about $1.21 an hour in us-east-1; `up` looks up the
 current price for your region. `--spot` is cheaper, but AWS can take the machine back during a
@@ -97,19 +136,13 @@ port while the tunnel is open. If your account needs network logs, `--flow-logs 
 [the policy AWS needs](https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3-permissions.html)
 first. Otherwise AWS writes one itself, which can replace the bucket's own policy.
 
-**What you need.**
-
-- The AWS CLI v2 and its
-  [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
-- A quota of at least 8 vCPUs for "Running On-Demand G and VT instances", or for "All G and VT
-  Spot Instance Requests" with `--spot`. New accounts often start at 0, and approval can take
-  days. 8 is enough for one machine, but AWS goes on counting a removed one for 10 minutes or
-  more, so starting again right after `down` can fail.
-- Permissions. If you aren't an administrator of the account, ask one to deploy
-  `qwen-subagent/cloud/aws-permissions.yaml` once and attach its `qwen-gpu-user` policy to you.
-  It allows GPU machines of three sizes in a network of their own, and nothing the account
-  already has. Only your GPU quota limits how many. Everyone with the policy shares one machine,
-  so any of them can use it or remove it.
+**Sharing an account.** There is one machine for each AWS account and region, not one for
+each person. If a colleague's machine is already running there, `up` says so and stops; run
+`connect` to use theirs, and add the same settings entry, which only `up --yes` prints. It
+answers one request at a time, so your tasks wait for each other. Any of you can remove it
+with `down`, even while someone else is using it. The `qwen-gpu-user` policy allows GPU
+machines of three sizes in a network of their own, and nothing the account already has. Only
+the GPU quota limits how many.
 
 ## Optional: usage nudge
 
