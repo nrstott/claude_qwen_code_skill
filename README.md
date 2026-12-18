@@ -63,36 +63,58 @@ are up.
 
 ## Optional: no GPU? Rent one on AWS
 
-If your computer can't run Qwen, `qwen_cloud.py` can start a GPU machine in your own AWS
-account that serves Qwen4 35B (Unsloth's `UD-Q3_K_XL` file, with llama.cpp). You pay AWS by
-the hour while it runs, and nothing when it is gone.
+If your computer can't run Qwen, `qwen_cloud.py` can start a GPU machine in an AWS account
+that serves Qwen4 35B (Unsloth's `UD-Q3_K_XL` file, with llama.cpp). AWS charges by the hour
+while it runs, and nothing when it is gone.
 
-**Set up once.**
+There are two parts. An administrator of the AWS account prepares it once, and then each
+person sets up their own computer. If the account is yours, do both.
 
-1. Install [Qwen Code](https://github.com/QwenLM/qwen-code), which gives you the `qwen`
-   command, and this skill as above. You don't need a model yet.
-2. Install the AWS CLI v2 and its
-   [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
-   and sign in to the account that will pay, for example with `aws sso login`.
-3. Ask AWS for GPU quota: at least 8 vCPUs of "Running On-Demand G and VT instances", in the
-   Service Quotas console or with the command below. New accounts often start at 0, and
-   approval can take days. With `--spot` it is "All G and VT Spot Instance Requests"
-   (`L-3819A6DF`) instead. 8 is enough for one machine, but AWS goes on counting a removed one
-   for 10 minutes or more, so starting again right after `down` can fail.
+### For administrators: prepare the AWS account
+
+You do this once for each account and region. It starts nothing and costs nothing.
+
+1. Choose the account that will pay, and a region that has the machine, such as us-east-1.
+2. Ask AWS for GPU quota in that region: at least 8 vCPUs of "Running On-Demand G and VT
+   instances", in the Service Quotas console or with the command below. New accounts often
+   start at 0, and approval can take days. For `--spot`, also ask for "All G and VT Spot
+   Instance Requests" (`L-3819A6DF`).
 
    ```bash
    aws service-quotas request-service-quota-increase --service-code ec2 \
      --quota-code L-DB2E81BA --desired-value 8
    ```
 
-4. If you aren't an administrator of the account, ask one to run this once and attach the
-   `qwen-gpu-user` policy it creates to your user or role:
+3. Give the people who aren't administrators permission. This creates two policies:
 
    ```bash
    aws cloudformation deploy --stack-name qwen-gpu-permissions \
      --capabilities CAPABILITY_NAMED_IAM \
      --template-file qwen-subagent/cloud/aws-permissions.yaml
    ```
+
+   Attach the `qwen-gpu-user` policy to each person's user or role. With IAM Identity Center,
+   add it to their permission set as a customer managed policy of that name. Leave
+   `qwen-gpu-boundary` alone: it limits the roles that the machine itself gets.
+4. If your account needs network logs, choose an S3 bucket for them and give it
+   [the policy AWS needs](https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3-permissions.html).
+   Otherwise AWS writes one itself, which can replace the bucket's own policy. Tell each
+   person the bucket's ARN, for `--flow-logs`.
+5. Tell each person the account, the region and how to sign in.
+
+What the policy allows: GPU machines of three sizes, from Amazon's own images, in a network
+that the tool creates, and nothing the account already has. It doesn't limit how many
+machines; the GPU quota does. 8 vCPUs is room for one.
+
+### For users: set up your computer and use it
+
+**Set up once.**
+
+1. Install [Qwen Code](https://github.com/QwenLM/qwen-code), which gives you the `qwen`
+   command, and this skill as above. You don't need a model yet.
+2. Install the AWS CLI v2 and its
+   [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
+3. Sign in to the account your administrator prepared, for example with `aws sso login`.
 
 **Each time you want to work.**
 
@@ -103,7 +125,9 @@ python3 qwen-subagent/scripts/qwen_cloud.py up --yes
 python3 qwen-subagent/scripts/qwen_cloud.py down   # removes it and confirms it is gone
 ```
 
-1. Run `up`. It checks the steps above, says what is missing and shows the price.
+1. Run `up`. It checks the setup, says what is missing and shows the price. Add `--profile`
+   and `--region` if they aren't your defaults, and `--flow-logs ARN` if your administrator
+   gave you one.
 2. Run `up --yes`. The machine is ready about 6 minutes after AWS has one free; each zone
    that is full adds about 6 more.
 3. The first time, `up --yes` prints an entry for `~/.qwen/settings.json`. Add it to that file,
@@ -117,6 +141,20 @@ python3 qwen-subagent/scripts/qwen_cloud.py down   # removes it and confirms it 
 `connect` reopens the tunnel, which closes when your laptop sleeps and, by AWS's default, after
 20 minutes without use. The machine doesn't stop when the tunnel does.
 
+`down` says "Removed" only when AWS confirms that no machine is left in the account and region
+where `up` started it. If it prints a warning instead, you may still be paying.
+
+If `up --yes` says the quota has no room, a machine was probably removed in the last few
+minutes: AWS goes on counting it for 10 minutes or more. Wait and try again.
+
+**Sharing with colleagues.** There is one machine for each AWS account and region, not one
+for each person. If a colleague's machine is already running there, `up` says so and stops;
+run `connect` to use theirs, and add the same settings entry, which only `up --yes` prints.
+It answers one request at a time, so your tasks wait for each other. Any of you can remove it
+with `down`, even while someone else is using it.
+
+### Cost and security
+
 **Cost.** The default `g5.2xlarge` is about $1.21 an hour in us-east-1; `up` looks up the
 current price for your region. `--spot` is cheaper, but AWS can take the machine back during a
 task. If every zone is out of `g5.2xlarge`, try `--type g7.2xlarge`, a faster and easier to
@@ -125,24 +163,12 @@ itself after 20 minutes without a request. A busy one is never stopped, so there
 limit on the cost: about $29 for a full day. `--max-hours H` sets one. A schedule in AWS also
 removes the machine within about an hour if it freezes, even when your laptop is off.
 
-`down` says "Removed" only when AWS confirms that no machine is left in the account and region
-where `up` started it. If it prints a warning instead, you may still be paying.
-
 **Security.** The skill uses your AWS sign-in and never reads or stores a key. The machine
 accepts no incoming connections; your laptop reaches it through an AWS Session Manager tunnel.
 Your code and prompts are sent to that machine, and other programs on your laptop can use the
 port while the tunnel is open. If your account needs network logs, `--flow-logs ARN` (or
-`QWEN_CLOUD_FLOW_LOGS`) records the machine's connections in an S3 bucket you already have. Give that bucket
-[the policy AWS needs](https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3-permissions.html)
-first. Otherwise AWS writes one itself, which can replace the bucket's own policy.
-
-**Sharing an account.** There is one machine for each AWS account and region, not one for
-each person. If a colleague's machine is already running there, `up` says so and stops; run
-`connect` to use theirs, and add the same settings entry, which only `up --yes` prints. It
-answers one request at a time, so your tasks wait for each other. Any of you can remove it
-with `down`, even while someone else is using it. The `qwen-gpu-user` policy allows GPU
-machines of three sizes in a network of their own, and nothing the account already has. Only
-the GPU quota limits how many.
+`QWEN_CLOUD_FLOW_LOGS`) records the machine's connections in the S3 bucket your administrator
+prepared.
 
 ## Optional: usage nudge
 
