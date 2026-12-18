@@ -80,10 +80,11 @@ python3 qwen-subagent/scripts/qwen_cloud.py down   # removes it and confirms it 
 
 **Cost.** The default `g5.2xlarge` is about $1.21 an hour in us-east-1; `up` looks up the
 current price for your region. `--spot` is cheaper, but AWS can take the machine back during a
-task. The machine deletes itself after 20 minutes without a request. A busy one is never
-stopped, so there is no fixed limit on the cost: about $29 for a full day. `--max-hours H` sets
-one. A schedule in AWS also removes the machine within about an hour if it freezes, even when
-your laptop is off.
+task. If every zone is out of `g5.2xlarge`, try `--type g7.2xlarge`, a faster and easier to
+find machine: $2.52 an hour, or about $0.85 with `--spot` (December 2026). The machine deletes
+itself after 20 minutes without a request. A busy one is never stopped, so there is no fixed
+limit on the cost: about $29 for a full day. `--max-hours H` sets one. A schedule in AWS also
+removes the machine within about an hour if it freezes, even when your laptop is off.
 
 `down` says "Removed" only when AWS confirms that no machine is left in the account and region
 where `up` started it. If it prints a warning instead, you may still be paying.
@@ -102,7 +103,8 @@ first. Otherwise AWS writes one itself, which can replace the bucket's own polic
   [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
 - A quota of at least 8 vCPUs for "Running On-Demand G and VT instances", or for "All G and VT
   Spot Instance Requests" with `--spot`. New accounts often start at 0, and approval can take
-  days.
+  days. 8 is enough for one machine, but AWS goes on counting a removed one for 10 minutes or
+  more, so starting again right after `down` can fail.
 - Permissions. If you aren't an administrator of the account, ask one to deploy
   `qwen-subagent/cloud/aws-permissions.yaml` once and attach its `qwen-gpu-user` policy to you.
   It allows GPU machines of three sizes in a network of their own, and nothing the account

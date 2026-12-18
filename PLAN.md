@@ -144,8 +144,9 @@ The machine image is not pinned, so that it gets security updates.
 - [x] Independent review, and fixes for what it found
 - [x] First test on AWS: start, use, reconnect and `down` (2026-12-17, about $1)
 - [x] Try the zones most likely to have a machine first, by AWS's placement score
-- [ ] Trigger every automatic shutdown on AWS (needs approval)
-- [ ] Repeat the test as a user with only the `qwen-gpu-user` policy, and fix what it lacks
+- [x] Trigger the automatic shutdowns on AWS: idle, off switch and failed setup (2026-12-17, about $1)
+- [x] See the machine's own `--max-hours` limit work (2026-12-17)
+- [x] Repeat the test as a user with only the `qwen-gpu-user` policy, on a spot `g7.2xlarge` (2026-12-17, under $1); it lacked nothing
 - [ ] Merge and push (needs approval)
 
 ## What the AWS test must answer
@@ -156,12 +157,14 @@ The first test on AWS, as an administrator with a `g5.2xlarge` on demand in us-e
 |---|---|
 | Does 250k context fit in 24 GB? | **Yes**, with about 600 MB to spare. With 234,549 tokens loaded it found a number hidden a third of the way in |
 | How fast is it? | **86 tokens/s** on a short prompt, 50 after 120k tokens and 35 after 235k. It reads 2,200 to 2,600 tokens/s |
-| How long does a start take? | **5 minutes** from launch to ready. Each zone without a free machine added about 6 minutes: three did, so the first start took 26 |
+| How long does a start take? | **5 to 6 minutes** from launch to ready, but `g5.2xlarge` was scarce: 11 of 15 attempts that day found a full zone, at 6 to 7 minutes each. The three full starts took 26, 33 and 39 minutes |
 | Does this llama.cpp version run this file well on an A10G? | **Yes**, including tool calls and a small coding task through the skill |
-| Does every shutdown layer work? | Not tested yet. Each one must be triggered for real, including the AWS schedule with the machine's own timers turned off. A request longer than the idle limit must not be cut off |
+| Does every shutdown layer work? | **Yes.** With `--idle 5`, an 8-minute reply wasn't cut off, and the machine deleted itself 6 minutes after it ended. The AWS off switch ended a busy machine within a minute of its time. A wrong model checksum made setup fail, and the machine deleted itself. The machine's own `--max-hours` limit stopped a busy machine 47 minutes before the off switch was due. (Normally both are set to the same time, and either may win) |
 | Does the tunnel survive one long reply? | **Yes**, when it streams: 135,000 tokens over 36 minutes, without a break. A reply that doesn't stream for over 20 minutes wasn't tried |
-| Is the `qwen-gpu-user` policy enough? | Not tested yet. It passes AWS's policy simulator. Whether CloudFormation tags each new part in time for the next step can only be seen for real |
-| Do flow logs start with that policy? | **Yes** as an administrator, with the bucket's policy already in place |
+| Is the `qwen-gpu-user` policy enough? | **Yes.** A role with only that policy started a spot machine, used it, reconnected, interrupted a start with Ctrl-C, and removed both an ended and a running machine. A shell on the machine and remote commands were refused |
+| Is `g7.2xlarge` a good choice? | **Yes**, on spot: $0.82 to $0.87 an hour, and both starts found a machine in the first zone. It writes 116 tokens/s on a short prompt, 62 after 118k tokens and 42 after 230k, reads 3,500 to 4,000 tokens/s, and has 32 GB, of which the full context uses 22. On demand it costs $2.52 |
+| Can you start again right after `down`? | **Not always.** AWS counts a removed spot machine against the quota for a while, and a quota of 8 vCPUs has room for one machine. A start 6 minutes after the first machine ended was refused; one 17 minutes after it worked. `up` now explains this |
+| Do flow logs start with that policy? | **Yes**, with the bucket's policy already in place |
 
 ## Not in this version
 

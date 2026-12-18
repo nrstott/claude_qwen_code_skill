@@ -1805,6 +1805,38 @@ class UpConfirmedTest(Base):
                 zones = [self.params_of(c)["AvailabilityZone"] for c in self.create_calls()]
                 self.assertEqual(zones, ["us-east-1a", "us-east-1b"])
 
+    def test_the_spot_quota_message_explains_the_wait(self):
+        reason = ('Resource handler returned message: "Max spot instance count exceeded '
+                  '(Service: Ec2, Status Code: 400, ...)"')
+        over = self.tunnel_port()
+        p = self.run_cloud("up", "--yes", "--spot", "--region", "us-east-1",
+                           FAKE_AWS_ZONE_FAIL="us-east-1a", FAKE_AWS_ZONE_REASON=reason,
+                           **over)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # The quota covers the whole region: no other zone is tried.
+        self.assertEqual(len(self.create_calls()), 1, self.call_texts())
+        self.assertIn("All G and VT Spot Instance Requests", p.stderr)
+        self.assertIn("10 minutes or more", p.stderr)
+        self.assertIn(reason, p.stderr)
+        # Nothing was left running, so no money warning.
+        self.assertNotIn("costing money", p.stderr)
+
+    def test_the_on_demand_quota_message_explains_the_wait(self):
+        reason = ('You have requested more vCPU capacity than your current vCPU limit of '
+                  '8 allows ... (Service: Ec2, ..., VcpuLimitExceeded)')
+        over = self.tunnel_port()
+        p = self.run_cloud("up", "--yes", "--region", "us-east-1",
+                           FAKE_AWS_ZONE_FAIL="us-east-1a", FAKE_AWS_ZONE_REASON=reason,
+                           **over)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        # The quota covers the whole region: no other zone is tried.
+        self.assertEqual(len(self.create_calls()), 1, self.call_texts())
+        self.assertIn("Running On-Demand G and VT instances", p.stderr)
+        self.assertIn("10 minutes or more", p.stderr)
+        self.assertIn(reason, p.stderr)
+        # Nothing was left running, so no money warning.
+        self.assertNotIn("costing money", p.stderr)
+
     def test_on_demand_tries_the_zone_most_likely_to_have_a_machine_first(self):
         over = self.tunnel_port()
         p = self.run_cloud("up", "--yes", "--region", "us-east-1",

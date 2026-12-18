@@ -983,6 +983,16 @@ def create_machine(a, profile, region, order, boundary, dropped, by_zone):
             tail = "; trying another zone" if i + 1 < len(order) else ""
             print(f"{zone} has no free {a.type}{tail}")
             continue
+        quota = any(w in low for w in ("max spot instance count exceeded", "vcpu limit",
+                                       "vcpulimitexceeded"))
+        if quota and status == "DELETE_COMPLETE":
+            # The vCPU quota covers the whole region, so no other zone is tried.
+            _, name = QUOTAS[a.spot]
+            raise StartError(
+                f'your "{name}" quota has no room for another machine. AWS goes on '
+                f"counting a removed machine for 10 minutes or more, so if you just "
+                f"removed one, wait and try again. Otherwise something else in the "
+                f'account is using the quota. AWS said: {last}', warn=False)
         message = f"the stack {STACK} failed with {status}: {last}"
         if status != "DELETE_COMPLETE":
             message += ". The stack was left behind; run `down` to remove it."

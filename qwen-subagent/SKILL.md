@@ -263,8 +263,9 @@ python3 <skill-dir>/scripts/qwen_cloud.py down        # remove it and confirm it
 - The user signs in to AWS themselves, for example with `aws sso login`. Never ask for, read
   or store their keys. Use `--profile` and `--region` to choose the account and place.
 - `up` says what is missing: the AWS CLI, its Session Manager plugin, GPU quota or a region
-  with the machine. The user has to ask AWS for quota, which can take days. Someone who isn't
-  an administrator of the account needs `cloud/aws-permissions.yaml` deployed first.
+  with the machine. The user has to ask AWS for quota, which can take days. If every zone is
+  full, `--type g7.2xlarge` is easier to get; show its price and ask again first. Someone who
+  isn't an administrator of the account needs `cloud/aws-permissions.yaml` deployed first.
 - The first time, `up` prints an entry for `~/.qwen/settings.json`. Show it to the user and
   let them add it, or add it if they ask you to. Then run tasks with
   `--model qwen4-35b-a3b-aws`.
