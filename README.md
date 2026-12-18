@@ -25,7 +25,7 @@ reviews its patch before it is applied to your checkout.
 - git: tasks run in git worktrees, so your project must be a git repository.
 - Claude Code.
 - The `qwen` command on PATH with at least one model configured — local (such as LM Studio)
-  or hosted.
+  or hosted. If your computer can't run one, you can [rent a GPU on AWS](#optional-no-gpu-rent-one-on-aws).
 
 ## Install
 
@@ -60,6 +60,56 @@ Each check becomes a worktree script the worker runs as is, and the script itsel
 check before and after each task. `setup` with no flags shows what is saved; `--remove NAME`
 drops an entry. `qwen_task.py models` lists the configured models and whether local servers
 are up.
+
+## Optional: no GPU? Rent one on AWS
+
+If your computer can't run Qwen, `qwen_cloud.py` can start a GPU machine in your own AWS
+account that serves Qwen4 35B (Unsloth's `UD-Q3_K_XL` file, with llama.cpp):
+
+```bash
+aws sso login                                      # or however you sign in to AWS
+python3 qwen-subagent/scripts/qwen_cloud.py up     # checks and price; creates nothing
+python3 qwen-subagent/scripts/qwen_cloud.py up --yes
+python3 qwen-subagent/scripts/qwen_cloud.py down   # removes it and confirms it is gone
+```
+
+`status` shows whether it is busy and the cost so far, and `logs` shows the startup log.
+`connect` reopens the tunnel, which closes when your laptop sleeps and, by AWS's default, after
+20 minutes without use. The machine doesn't stop when the tunnel does. The first `up --yes` prints an entry to add to
+`~/.qwen/settings.json`; after that, tasks use it with `--model qwen4-35b-a3b-aws`.
+
+**Cost.** The default `g5.2xlarge` is about $1.21 an hour in us-east-1; `up` looks up the
+current price for your region. `--spot` is cheaper, but AWS can take the machine back during a
+task. If every zone is out of `g5.2xlarge`, try `--type g7.2xlarge`, a faster and easier to
+find machine: $2.52 an hour, or about $0.85 with `--spot` (December 2026). The machine deletes
+itself after 20 minutes without a request. A busy one is never stopped, so there is no fixed
+limit on the cost: about $29 for a full day. `--max-hours H` sets one. A schedule in AWS also
+removes the machine within about an hour if it freezes, even when your laptop is off.
+
+`down` says "Removed" only when AWS confirms that no machine is left in the account and region
+where `up` started it. If it prints a warning instead, you may still be paying.
+
+**Security.** The skill uses your AWS sign-in and never reads or stores a key. The machine
+accepts no incoming connections; your laptop reaches it through an AWS Session Manager tunnel.
+Your code and prompts are sent to that machine, and other programs on your laptop can use the
+port while the tunnel is open. If your account needs network logs, `--flow-logs ARN` (or
+`QWEN_CLOUD_FLOW_LOGS`) records the machine's connections in an S3 bucket you already have. Give that bucket
+[the policy AWS needs](https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3-permissions.html)
+first. Otherwise AWS writes one itself, which can replace the bucket's own policy.
+
+**What you need.**
+
+- The AWS CLI v2 and its
+  [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
+- A quota of at least 8 vCPUs for "Running On-Demand G and VT instances", or for "All G and VT
+  Spot Instance Requests" with `--spot`. New accounts often start at 0, and approval can take
+  days. 8 is enough for one machine, but AWS goes on counting a removed one for 10 minutes or
+  more, so starting again right after `down` can fail.
+- Permissions. If you aren't an administrator of the account, ask one to deploy
+  `qwen-subagent/cloud/aws-permissions.yaml` once and attach its `qwen-gpu-user` policy to you.
+  It allows GPU machines of three sizes in a network of their own, and nothing the account
+  already has. Only your GPU quota limits how many. Everyone with the policy shares one machine,
+  so any of them can use it or remove it.
 
 ## Optional: usage nudge
 

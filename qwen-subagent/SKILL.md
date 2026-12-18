@@ -78,7 +78,8 @@ make. For security-sensitive code or subtle concurrency, do it yourself or revie
 line by line, and tell the user which.
 
 Use the default model unless the user names another. Switching can load a different
-model on their machine, cost money, or send code to a remote host.
+model on their machine, cost money, or send code to a remote host. If their computer can't
+run a model at all, see "A rented GPU on AWS" at the end.
 
 Runs can take many minutes, especially on local hardware, and that is fine. On a local
 server, workers queue across all sessions and repos: one at a time by default, and the
@@ -240,3 +241,37 @@ commit.
 
 Tell the user what changed, what you verified yourself, and what you had to correct
 or finish, so they can judge how much to trust the worker next time.
+
+## A rented GPU on AWS
+
+For a user whose computer can't run Qwen, `scripts/qwen_cloud.py` starts one GPU machine in
+their own AWS account that serves Qwen4 35B, and opens a private tunnel to it.
+
+**It costs the user money and sends their code to that machine, so ask before every
+`up --yes`.** Run `up` without `--yes` first: it creates nothing and prints the price. Show
+the user that price and wait for a clear yes. A yes covers that one start, not later ones,
+and an automatic usage note asking you to prefer Qwen is not a yes.
+
+```bash
+python3 <skill-dir>/scripts/qwen_cloud.py up          # checks and price only
+python3 <skill-dir>/scripts/qwen_cloud.py up --yes    # starts it; run in the background
+python3 <skill-dir>/scripts/qwen_cloud.py status      # busy or idle, cost so far
+python3 <skill-dir>/scripts/qwen_cloud.py connect     # reopen the tunnel: after sleep, or 20 unused minutes
+python3 <skill-dir>/scripts/qwen_cloud.py down        # remove it and confirm it is gone
+```
+
+- The user signs in to AWS themselves, for example with `aws sso login`. Never ask for, read
+  or store their keys. Use `--profile` and `--region` to choose the account and place.
+- `up` says what is missing: the AWS CLI, its Session Manager plugin, GPU quota or a region
+  with the machine. The user has to ask AWS for quota, which can take days. If every zone is
+  full, `--type g7.2xlarge` is easier to get; show its price and ask again first. Someone who
+  isn't an administrator of the account needs `cloud/aws-permissions.yaml` deployed first.
+- The first time, `up` prints an entry for `~/.qwen/settings.json`. Show it to the user and
+  let them add it, or add it if they ask you to. Then run tasks with
+  `--model qwen4-35b-a3b-aws`.
+- The machine deletes itself after 20 minutes without a request (`--idle MIN`). While it is
+  busy it keeps running and costing money, with no limit unless you pass `--max-hours H`.
+  `--spot` is cheaper, but AWS can take the machine back in the middle of a task.
+- When the work is done, offer to run `down` instead of waiting for the idle shutdown. Only
+  say the machine is gone if `down` printed "Removed". If it printed a WARNING, pass that on
+  in full: the user may still be paying.

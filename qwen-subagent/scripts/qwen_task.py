@@ -53,6 +53,7 @@ CHECK_DIR = ".qwen-task"  # in the worktree; never part of the patch
 EFFORT_FILE = ".qwen/settings.json"  # in the worktree, so the user's settings stay as they are
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 MAX_REPLY = 200_000  # characters, about 50k tokens: reasoning models think at length
+CLOUD_PORT = int(os.environ.get("QWEN_CLOUD_PORT", 18434))  # qwen_cloud.py's tunnel to AWS
 MAX_READING = 80  # tool calls before the first edit; a good 9-file change needed 55
 LONG_REPLY, MAX_LOST = 20_000, 2  # stop once this many replies this long were thrown away
 TOO_BROAD = {"*", "bash", "sh", "zsh", "fish", "env", "sudo", "xargs", "eval",
@@ -822,7 +823,10 @@ def cmd_models(_a, _repo):
                         servers[url] = "server up" if r.status == 200 else f"HTTP {r.status}"
                 except OSError as e:
                     servers[url] = f"SERVER NOT RESPONDING ({e})"
-            where = f"local, {servers[url]}" if local else "remote: code is sent to this host"
+            if local and f":{CLOUD_PORT}/" in url + "/":
+                where = f"your AWS machine, {servers[url]}: code is sent there"
+            else:
+                where = f"local, {servers[url]}" if local else "remote: code is sent to this host"
             print(f"{'*' if m['id'] == default else ' '} {m['id']}  {url}  [{where}]")
     print("* = default")
 

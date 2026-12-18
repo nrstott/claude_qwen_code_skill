@@ -644,6 +644,24 @@ class QwenTaskE2ETest(Base):
             return True
         return True
 
+    def test_models_says_that_the_aws_tunnel_is_not_local(self):
+        # Port 1 refuses connections, so the result doesn't depend on this computer.
+        self.init_repo({"a.txt": "a\n"})
+        self.write_settings({"model": {"name": "here"}, "modelProviders": {"openai": [
+            {"id": "here", "baseUrl": "http://localhost:1/v1"},
+            {"id": "aws", "baseUrl": "http://127.0.0.1:2/v1"},
+            {"id": "aws-bare", "baseUrl": "http://localhost:2"},
+            {"id": "far", "baseUrl": "https://models.invalid/v1"}]}})
+        p = self.task("models", QWEN_CLOUD_PORT="2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = {x[2:].split()[0]: x for x in p.stdout.splitlines() if "http" in x}
+        self.assertIn("[local, SERVER NOT RESPONDING", lines["here"])
+        for name in ("aws", "aws-bare"):
+            self.assertIn("[your AWS machine, SERVER NOT RESPONDING", lines[name])
+            self.assertIn("code is sent there", lines[name])
+            self.assertNotIn("local,", lines[name])
+        self.assertIn("remote: code is sent to this host", lines["far"])
+
 
 if __name__ == "__main__":
     unittest.main()
