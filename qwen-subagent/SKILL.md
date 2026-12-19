@@ -16,6 +16,10 @@ task gets its own worktree, so it is safe to run while other subagents, other
 sessions or the user are changing the same repo. The user's checkout is not touched
 until you apply the patch.
 
+On Windows, run the scripts with `python` instead of `python3`, which is often the
+Microsoft Store stub there. They run natively: checks are bash commands run by Git Bash,
+and the worker's shell commands run there too, so write checks as you would on Linux.
+
 ## 1. Know how the repo builds and tests
 
 The worker should never have to work out how to build or test. Save that once per
