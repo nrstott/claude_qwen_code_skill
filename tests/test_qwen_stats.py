@@ -44,7 +44,7 @@ class QwenStatsE2ETest(unittest.TestCase):
 
     def stats(self, *args):
         p = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)],
-                           capture_output=True, text=True, timeout=30,
+                           capture_output=True, text=True, encoding="utf-8", timeout=30,
                            env={**os.environ, "QWEN_SUBAGENT_HOME": str(self.home),
                                 "QWEN_HOME": str(self.qhome),
                                 "HOME": str(self.tmp / "no-such-home"), "TZ": "UTC"})

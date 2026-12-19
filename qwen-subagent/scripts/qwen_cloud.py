@@ -44,6 +44,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+WINDOWS = os.name == "nt"
+
 STACK = "qwen-gpu"
 LOCAL_PORT = int(os.environ.get("QWEN_CLOUD_PORT", 18434))
 REMOTE_PORT = 8080
@@ -118,19 +120,28 @@ def last_line(text):
 
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
 def save_state(state):
-    """Write cloud.json atomically with mode 0600."""
+    """Write cloud.json atomically with mode 0600 (on Windows, the profile folder's own
+    permissions already keep other users out)."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE_FILE.with_name(f"cloud.{os.getpid()}.tmp")
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
-        os.fchmod(f.fileno(), 0o600)
-    tmp.replace(STATE_FILE)
+        if not WINDOWS:
+            os.fchmod(f.fileno(), 0o600)
+    for attempt in range(100):
+        try:
+            tmp.replace(STATE_FILE)
+            return
+        except PermissionError:  # Windows, while another process is reading it
+            if attempt == 99:
+                raise
+            time.sleep(0.02)
 
 
 def resolve_profile(a):
@@ -233,15 +244,26 @@ def tunnel_is_ours(pid):
     The localPortNumber token tells ours apart from the user's own Session Manager
     sessions, which must never be signalled.
     """
-    try:  # `ps` rather than /proc, which macOS does not have
-        p = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
-                           capture_output=True)
+    try:
+        args = command_line(pid).split()
     except OSError:
         return False
-    args = p.stdout.decode(errors="replace").split()
     port_arg = f"localPortNumber={LOCAL_PORT}"
     return ("ssm" in args and "start-session" in args
             and any(port_arg in a for a in args))
+
+
+def command_line(pid):
+    """The command line of a running process, or "" when there is none."""
+    if WINDOWS:
+        query = (f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}')"
+                 ".CommandLine")
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
+                           capture_output=True)
+    else:  # `ps` rather than /proc, which macOS does not have
+        p = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                           capture_output=True)
+    return p.stdout.decode(errors="replace")
 
 
 def close_tunnel():
@@ -255,8 +277,11 @@ def close_tunnel():
     if not pid:
         return
     if tunnel_is_ours(pid):
-        with contextlib.suppress(OSError):  # its group, as it was started detached
-            os.killpg(pid, signal.SIGTERM)
+        if WINDOWS:  # no process groups; end aws.exe and the plugin it started
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        else:
+            with contextlib.suppress(OSError):  # its group, as it was started detached
+                os.killpg(pid, signal.SIGTERM)
     state["tunnel_pid"] = None
     save_state(state)
 
@@ -274,6 +299,34 @@ def probe(path):
         return None, b""
 
 
+def windows_listening(port):
+    """Whether any TCP socket listens on this port, IPv4 or IPv6, on Windows.
+
+    Connecting can't tell there: Windows retries a refused connection to localhost for
+    about 2 seconds, so a closed port looks like a stuck listener. The system's own table
+    of listening sockets answers at once, and also sees 0.0.0.0 and ::1."""
+    import ctypes
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    # (address family, table class, bytes per row, where the port is in a row): IPv4's
+    # basic listener table (MIB_TCPROW) and IPv6's with owners (MIB_TCP6ROW_OWNER_PID).
+    for family, table, row, at in ((socket.AF_INET, 0, 20, 8), (socket.AF_INET6, 3, 56, 20)):
+        size = ctypes.c_ulong(0)
+        for _ in range(5):  # the table can grow between asking its size and reading it
+            buf = ctypes.create_string_buffer(max(size.value, 4))
+            err = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family,
+                                               table, 0)
+            if err != 122:  # ERROR_INSUFFICIENT_BUFFER
+                break
+        if err:
+            continue
+        data = buf.raw
+        for i in range(int.from_bytes(data[:4], "little")):
+            start = 4 + i * row + at
+            if int.from_bytes(data[start:start + 2], "big") == port:  # network order
+                return True
+    return False
+
+
 def tunnel_state():
     """What is on LOCAL_PORT now: "open", "not ready", "other" or "closed".
 
@@ -281,12 +334,16 @@ def tunnel_state():
     start-session`, /health answers 200 and /v1/models lists our model. Our own tunnel
     without that proof is merely "not ready" while the machine boots; a listener we did
     not start — even a healthy server listing another program's model — is "other"."""
-    try:
-        socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=3).close()
-    except ConnectionRefusedError:
-        return "closed"  # nothing listens; any other error means something holds the port
-    except OSError:
-        pass
+    if WINDOWS:
+        if not windows_listening(LOCAL_PORT):
+            return "closed"
+    else:
+        try:
+            socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=3).close()
+        except ConnectionRefusedError:
+            return "closed"  # nothing listens; any other error means something holds the port
+        except OSError:
+            pass
     pid = load_state().get("tunnel_pid")
     ours = bool(pid) and tunnel_is_ours(pid)
     health, _ = probe("/health")
@@ -754,12 +811,16 @@ def port_free():
     A tunnel we just closed needs a moment to die, so keep checking for up to 3 seconds."""
     deadline = time.time() + 3
     while True:
-        try:
-            socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=2).close()
-        except ConnectionRefusedError:
-            return  # nobody is listening
-        except OSError:
-            pass  # such as a timeout: a listener that is stuck still holds the port
+        if WINDOWS:
+            if not windows_listening(LOCAL_PORT):
+                return
+        else:
+            try:
+                socket.create_connection(("127.0.0.1", LOCAL_PORT), timeout=2).close()
+            except ConnectionRefusedError:
+                return  # nobody is listening
+            except OSError:
+                pass  # such as a timeout: a listener that is stuck still holds the port
         if time.time() >= deadline:
             die(f"something is already listening on 127.0.0.1:{LOCAL_PORT}; stop it, "
                 f"or the tunnel cannot open")
@@ -889,12 +950,14 @@ def up_confirmed(a, profile, region, account, partition, order, dropped, by_zone
         boundary = None
 
     # Closing the terminal or being killed while a machine may be starting should still
-    # leave the warning, so SIGHUP and SIGTERM are treated like Ctrl-C here. A signal
-    # already ignored — `nohup` does that to SIGHUP — is left alone.
+    # leave the warning, so SIGHUP and SIGTERM are treated like Ctrl-C here, and on
+    # Windows, which has no SIGHUP, Ctrl-Break. A signal already ignored — `nohup` does
+    # that to SIGHUP — is left alone.
     def on_signal(signum, frame):
         raise KeyboardInterrupt()
     saved_hands = {}
-    for s in (signal.SIGHUP, signal.SIGTERM):
+    for s in [getattr(signal, n) for n in ("SIGHUP", "SIGBREAK", "SIGTERM")
+              if hasattr(signal, n)]:
         if signal.getsignal(s) is not signal.SIG_IGN:
             saved_hands[s] = signal.signal(s, on_signal)
     try:
@@ -962,7 +1025,7 @@ def create_machine(a, profile, region, order, boundary, dropped, by_zone):
             line += f" at ${zone_price:.2f} per hour"
         print(line + " ...")
         out = aws("cloudformation", "create-stack", "--stack-name", STACK,
-                  "--template-body", f"file://{TEMPLATE}",
+                  "--template-body", f"file://{TEMPLATE.as_posix()}",
                   "--capabilities", "CAPABILITY_IAM", "--on-failure", "DELETE",
                   "--parameters", json.dumps(param_list), profile=profile, region=region)
         stack_id = out.get("StackId")
@@ -1042,12 +1105,26 @@ def open_tunnel(profile, region, instance_id):
         cmd += ["--profile", profile]
     TUNNEL_LOG.parent.mkdir(parents=True, exist_ok=True)
     log = open(TUNNEL_LOG, "ab")  # kept across sessions, so a restart is still visible
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True, env={**os.environ, "AWS_PAGER": ""})
+    proc = start_detached(cmd, stdout=log, stderr=subprocess.STDOUT,
+                          env={**os.environ, "AWS_PAGER": ""})
     state = load_state()
     state["tunnel_pid"] = proc.pid
     save_state(state)
     return proc
+
+
+def start_detached(cmd, **kw):
+    """Start the tunnel so that it outlives this program and the terminal it ran in."""
+    if not WINDOWS:
+        return subprocess.Popen(cmd, start_new_session=True, **kw)
+    # A hidden console of its own, out of our console's Ctrl-C, and out of the job that
+    # a calling tool may kill when this program ends, where the job allows that.
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    try:
+        return subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                                **kw)
+    except OSError:
+        return subprocess.Popen(cmd, creationflags=flags, **kw)
 
 
 def wait_until_ready(profile, region, minutes=READY_MINUTES):
@@ -1116,7 +1193,7 @@ def settings_need_entry():
     """Whether no model in the user's Qwen settings already points at our tunnel port."""
     f = Path(os.environ.get("QWEN_HOME", Path.home() / ".qwen")) / "settings.json"
     try:
-        s = json.loads(f.read_text())
+        s = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return True
     for group in (s.get("modelProviders") or {}).values():
@@ -1202,6 +1279,9 @@ def cmd_logs(a):
 
 
 def main():
+    if WINDOWS:  # piped output is in the ANSI code page there
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     both = argparse.ArgumentParser(add_help=False)

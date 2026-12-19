@@ -59,7 +59,7 @@ def windows(limits):
 
 def load():
     try:
-        return windows(json.loads(STATE.read_text()))
+        return windows(json.loads(STATE.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return {}
 
@@ -92,7 +92,7 @@ def log_usage(usage, saved, now):
         if usage.get(name):
             entry[name] = usage[name]
     HOME.mkdir(parents=True, exist_ok=True)
-    with USAGE_LOG.open("a") as f:
+    with USAGE_LOG.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
 
@@ -104,7 +104,7 @@ def statusline(data):
         if usage != saved:
             HOME.mkdir(parents=True, exist_ok=True)
             tmp = STATE.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(usage))
+            tmp.write_text(json.dumps(usage), encoding="utf-8")
             tmp.replace(STATE)
         log_usage(usage, saved, now)
     except Exception:
@@ -138,6 +138,9 @@ def hook(_data):
 
 if __name__ == "__main__":
     try:
+        if os.name == "nt":  # Claude Code talks UTF-8; Windows pipes default to the ANSI page
+            for stream in (sys.stdin, sys.stdout):
+                stream.reconfigure(encoding="utf-8", errors="replace")
         {"statusline": statusline, "hook": hook}[sys.argv[1]](json.load(sys.stdin))
     except Exception:
         pass

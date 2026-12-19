@@ -31,7 +31,7 @@ class UsageNudgeE2ETest(unittest.TestCase):
     def statusline(self, rate_limits, home=None):
         data = {"model": {"display_name": "Claude"}, "rate_limits": rate_limits}
         p = subprocess.run([sys.executable, str(SCRIPT), "statusline"],
-                           input=json.dumps(data), capture_output=True, text=True, timeout=30,
+                           input=json.dumps(data), capture_output=True, text=True, encoding="utf-8", timeout=30,
                            env={**os.environ,
                                 "QWEN_SUBAGENT_HOME": str(home or self.home),
                                 "TZ": "UTC"})

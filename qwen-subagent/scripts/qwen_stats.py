@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +32,7 @@ def num(value):
 def json_lines(path):
     """The dict entries of a JSON-lines file; a missing or broken one gives nothing."""
     try:
-        text = path.read_text(errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     out = []
@@ -48,7 +49,7 @@ def json_lines(path):
 def load_json(path):
     """One JSON object from a file, or {} when it is missing or broken."""
     try:
-        data = json.loads(Path(path).read_text())
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -251,6 +252,9 @@ def print_table(header, rows):
 
 
 def main():
+    if os.name == "nt":  # piped output is in the ANSI code page there
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=int, default=7, help="how far back to count (default: 7)")

@@ -401,7 +401,9 @@ elif svc == "ssm":
         pidfile = os.environ.get("FAKE_AWS_TUNNEL_PIDS", "")
         if pidfile:  # so the tests can kill the session when they are done with it
             with open(pidfile, "a") as f:
-                f.write(f"{os.getpid()}\n")
+                # On Windows this runs under an .exe launcher, whose pid is the one the
+                # script started and saved.
+                f.write(f"{os.getppid() if os.name == 'nt' else os.getpid()}\n")
         if os.environ.get("FAKE_AWS_TUNNEL_DIES", ""):
             sys.stderr.write("fake aws: the session ended right away\n")
             sys.exit(1)
@@ -411,6 +413,46 @@ elif svc == "ssm":
 else:
     fail(f"unsupported service {svc}")
 '''
+
+
+WINDOWS = os.name == "nt"
+DETACHED = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS
+            else {"start_new_session": True})
+
+
+def _load_qwen_task():
+    import importlib.util
+    path = SCRIPT.parent / "qwen_task.py"
+    spec = importlib.util.spec_from_file_location("qwen_task_for_tests", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+QWEN_TASK = _load_qwen_task()
+
+
+def kill_group(pid):
+    """Kill a process started detached, and what it started."""
+    if WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+
+def write_windows_exe(path, script):
+    """An .exe that runs `script` with this Python: pip's launcher, a #! line and a zip
+    holding __main__.py, the way pip makes console commands."""
+    import io
+    import zipfile
+    from pip._vendor import distlib
+    launcher = Path(distlib.__file__).parent / "t64.exe"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("__main__.py", script)
+    path.write_bytes(launcher.read_bytes() + f'#!"{sys.executable}"\n'.encode()
+                     + archive.getvalue())
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -461,13 +503,21 @@ class Base(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="qwc-test-"))
         self.home = self.tmp / "cache"      # QWEN_SUBAGENT_HOME
         self.bin = self.tmp / "bin"         # the fake aws goes here, first on PATH
+        # Never the real 18434: a user's open tunnel there would fail these tests.
+        self.port = free_port()
         for d in (self.home, self.bin):
             d.mkdir(parents=True)
-        (self.bin / "aws").write_text(FAKE_AWS.replace("@PYTHON@", sys.executable))
-        (self.bin / "aws").chmod(0o755)
-        plugin = self.bin / "session-manager-plugin"
-        plugin.write_text("#!/bin/sh\nexit 0\n")
-        plugin.chmod(0o755)
+        if WINDOWS:
+            # The real AWS CLI is aws.exe, which qwen_cloud.py starts directly, so the
+            # fake is an .exe too: pip's script launcher with the fake appended.
+            write_windows_exe(self.bin / "aws.exe", FAKE_AWS.replace("@PYTHON@", ""))
+            (self.bin / "session-manager-plugin.cmd").write_text("@exit /b 0\r\n")
+        else:
+            (self.bin / "aws").write_text(FAKE_AWS.replace("@PYTHON@", sys.executable))
+            (self.bin / "aws").chmod(0o755)
+            plugin = self.bin / "session-manager-plugin"
+            plugin.write_text("#!/bin/sh\nexit 0\n")
+            plugin.chmod(0o755)
         self.state_path = self.tmp / "fake-state.json"
         self.log_path = self.tmp / "aws-calls.log"
         self.server = None                  # the fake tunnel, started on demand
@@ -475,13 +525,11 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         for proc in self.strays:
-            with contextlib.suppress(OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            kill_group(proc.pid)
         pidfile = self.tmp / "tunnel-pids"  # fake ssm sessions that are still sleeping
         if pidfile.exists():
             for line in pidfile.read_text().splitlines():
-                with contextlib.suppress(OSError):
-                    os.killpg(int(line), signal.SIGKILL)
+                kill_group(int(line))
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
@@ -498,13 +546,14 @@ class Base(unittest.TestCase):
              "FAKE_AWS_LOG": str(self.log_path),
              "FAKE_AWS_TUNNEL_PIDS": str(self.tmp / "tunnel-pids"),
              "QWEN_CLOUD_POLL": "0.05",
+             "QWEN_CLOUD_PORT": str(self.port),
              "PYTHONDONTWRITEBYTECODE": "1"}
         e.update({k: str(v) for k, v in over.items()})
         return e
 
     def run_cloud(self, *args, timeout=60, **over):
         p = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)],
-                           env=self.env(**over), capture_output=True, text=True,
+                           env=self.env(**over), capture_output=True, text=True, encoding="utf-8",
                            timeout=timeout)
         self.assertNotIn("Traceback", p.stderr, f"a traceback leaked:\n{p.stderr}")
         return p
@@ -568,7 +617,7 @@ class Base(unittest.TestCase):
             [str(self.bin / "aws"), "ssm", "start-session", "--target", "i-saved-tunnel",
              "--document-name", "AWS-StartPortForwardingSession",
              "--parameters", f"portNumber=8080,localPortNumber={port}"],
-            env=self.env(), start_new_session=True)
+            env=self.env(), **DETACHED)
         self.strays.append(proc)
         (self.home / "cloud.json").write_text(json.dumps({"tunnel_pid": proc.pid}))
         return proc
@@ -584,6 +633,8 @@ class Base(unittest.TestCase):
 
     @staticmethod
     def alive(pid):
+        if WINDOWS:  # there signal 0 is Ctrl-C, not a probe
+            return QWEN_TASK.windows_alive(pid)
         try:
             os.kill(pid, 0)
         except (ProcessLookupError, PermissionError) as e:
@@ -862,6 +913,8 @@ class StatusAndDownTest(Base):
         state = json.loads((self.home / "cloud.json").read_text())
         self.assertIsNone(state["tunnel_pid"])
 
+    @unittest.skipIf(WINDOWS, "Windows has no POSIX file modes; the profile folder's "
+                                "permissions keep the file private there")
     def test_the_state_file_is_written_private(self):
         port = free_port()  # the cmdline token must name `down`'s LOCAL_PORT (fix #16)
         tunnel = subprocess.Popen(
@@ -1221,7 +1274,7 @@ class UpDryRunTest(Base):
             p.stdout)
 
     def test_up_stops_without_the_session_manager_plugin(self):
-        (self.bin / "session-manager-plugin").unlink()
+        (self.bin / ("session-manager-plugin" + (".cmd" if WINDOWS else ""))).unlink()
         # PATH holds only the fake bin, so a real plugin on this computer can't be found.
         p = self.run_cloud("up", "--region", "us-east-1", PATH=str(self.bin))
         self.assertNotEqual(p.returncode, 0)
@@ -1230,7 +1283,7 @@ class UpDryRunTest(Base):
                       "session-manager-working-with-install-plugin.html", p.stderr)
 
     def test_up_stops_without_the_aws_cli(self):
-        (self.bin / "aws").rename(self.tmp / "hidden-aws")
+        (self.bin / ("aws" + (".exe" if WINDOWS else ""))).rename(self.tmp / "hidden-aws")
         # PATH holds only the fake bin, so no real aws can answer either.
         p = self.run_cloud("up", "--region", "us-east-1", PATH=str(self.bin))
         self.assertNotEqual(p.returncode, 0)
@@ -1672,13 +1725,15 @@ class UpConfirmedTest(Base):
         proc = subprocess.Popen(
             [sys.executable, str(SCRIPT), "up", "--yes", "--region", "us-east-1"],
             env=self.env(QWEN_CLOUD_PORT=free_port()),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            # Windows has no SIGINT to send to one process; Ctrl-Break goes to a group.
+            **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}))
         try:
             # The log holds JSON argv lists, so match one quoted token of the call.
             self.wait_for(lambda: self.log_path.exists() and '"start-session"'
                           in self.log_path.read_text(errors="replace"),
                           timeout=60, what="the tunnel to open")
-            proc.send_signal(signal.SIGINT)
+            proc.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
             out = proc.communicate(timeout=60)[0]
         finally:
             if proc.poll() is None:
@@ -1690,12 +1745,14 @@ class UpConfirmedTest(Base):
         self.assertIn("costing money in us-east-1 (profile default)", out)
         self.assertIn("`down --region us-east-1` removes it", out)
 
+    @unittest.skipIf(WINDOWS, "SIGTERM on Windows is TerminateProcess, which no program "
+                                "can catch; Ctrl-Break is tested instead")
     def test_sigterm_while_waiting_for_health_warns_about_money(self):
         # A closing terminal or a kill must not silence the warning either.
         proc = subprocess.Popen(
             [sys.executable, str(SCRIPT), "up", "--yes", "--region", "us-east-1"],
             env=self.env(QWEN_CLOUD_PORT=free_port()),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         try:
             self.wait_for(lambda: self.log_path.exists() and '"start-session"'
                           in self.log_path.read_text(errors="replace"),
@@ -1711,13 +1768,14 @@ class UpConfirmedTest(Base):
         self.assertIn("Interrupted", out)
         self.assertIn("costing money in us-east-1 (profile default)", out)
 
+    @unittest.skipIf(WINDOWS, "Windows has no SIGHUP or nohup")
     def test_an_ignored_sighup_stays_ignored_so_nohup_keeps_running(self):
         # `nohup` starts programs with SIGHUP ignored; installing a handler for it would
         # make a closing terminal stop an `up` the user deliberately detached.
         proc = subprocess.Popen(
             [sys.executable, str(SCRIPT), "up", "--yes", "--region", "us-east-1"],
             env=self.env(QWEN_CLOUD_PORT=free_port()),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
         try:
             self.wait_for(lambda: self.log_path.exists() and '"start-session"'
