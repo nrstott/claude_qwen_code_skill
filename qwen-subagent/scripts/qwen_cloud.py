@@ -103,7 +103,11 @@ def aws(service, *args, profile=None, region):
     cmd = ["aws", service, *map(str, args), "--region", region, "--output", "json"]
     if profile:
         cmd += ["--profile", profile]
-    p = subprocess.run(cmd, capture_output=True, env={**os.environ, "AWS_PAGER": ""})
+    # PYTHONUTF8 keeps the CLI's piped output UTF-8; on Windows it would otherwise
+    # default to the ANSI code page and crash on non-ASCII output (PYTHONIOENCODING
+    # is ignored by the frozen CLI, PYTHONUTF8 is not).
+    p = subprocess.run(cmd, capture_output=True,
+                       env={**os.environ, "AWS_PAGER": "", "PYTHONUTF8": "1"})
     if p.returncode != 0:
         raise AwsError(p.stderr.decode(errors="replace").strip())
     out = p.stdout.decode(errors="replace").strip()
@@ -1118,7 +1122,7 @@ def open_tunnel(profile, region, instance_id):
     TUNNEL_LOG.parent.mkdir(parents=True, exist_ok=True)
     log = open(TUNNEL_LOG, "ab")  # kept across sessions, so a restart is still visible
     proc = start_detached(cmd, stdout=log, stderr=subprocess.STDOUT,
-                          env={**os.environ, "AWS_PAGER": ""})
+                          env={**os.environ, "AWS_PAGER": "", "PYTHONUTF8": "1"})
     state = load_state()
     state["tunnel_pid"] = proc.pid
     save_state(state)
