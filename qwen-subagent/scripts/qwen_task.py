@@ -450,6 +450,64 @@ def parse_checks(items):
     return checks
 
 
+def checkout_roots(repo, given=None):
+    """Absolute spellings of the user's checkout that a check might use: the repo as found and
+    as given (a symlink), every worktree of it (saved checks are shared by all of them), each
+    resolved, and ~ and $HOME forms for those under the home folder."""
+    paths = {Path(repo)}
+    if given:
+        paths.add(Path(os.path.abspath(given)))
+    p = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo,
+                       capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+    paths |= {Path(line[len("worktree "):]) for line in p.stdout.splitlines()
+              if line.startswith("worktree ")}
+    paths |= {q.resolve() for q in paths}
+    roots, home = set(), Path.home()
+    for q in paths:
+        roots |= {str(q), q.as_posix()}
+        if WINDOWS and q.drive:  # Git Bash spells C:/Users as /c/Users
+            roots.add("/" + q.drive[0].lower() + q.as_posix()[len(q.drive):])
+        for h in {home, home.resolve()}:
+            if q.is_relative_to(h) and q != h:
+                rel = q.relative_to(h).as_posix()
+                roots |= {f"~/{rel}", f"$HOME/{rel}", f"${{HOME}}/{rel}"}
+    return roots
+
+
+def names_checkout(command, roots):
+    """The first of `roots` that `command` names as a whole path, not as part of another
+    (repo-other, repo.bak, /mnt/backup/repo), or None."""
+    for r in sorted(roots, key=len, reverse=True):
+        if re.search(r"(?<![\w.-])" + re.escape(r) + r"(?![\w.-])", command,
+                     re.IGNORECASE if WINDOWS else 0):
+            return r
+    return None
+
+
+def warn_absolute_checks(repo, checks, given=None):
+    """Warn about each check that names the user's checkout by absolute path, and return
+    their names. Such a check may run code from there, and then tests that code and not the
+    worker's."""
+    roots, named = checkout_roots(repo, given), []
+    for name, command in checks.items():
+        if r := names_checkout(command, roots):
+            named.append(name)
+            print(f"warning: check {name!r} names the user's checkout ({r}). If it runs code "
+                  "from there, it tests that code and not the worker's. Use a path relative to "
+                  "the repo root, and --link an ignored folder it needs.", file=sys.stderr)
+    return named
+
+
+def missing_ignored(repo, wt, link):
+    """Ignored files under `link` in the user's checkout that the worktree doesn't have,
+    leaving out Python's __pycache__, which trying a test first can leave behind."""
+    p = subprocess.run(["git", "ls-files", "-z", "-o", "-i", "--exclude-standard", "--", link],
+                       cwd=repo, capture_output=True, text=True, encoding="utf-8",
+                       errors="surrogateescape")  # a file name needn't be valid UTF-8
+    return [f for f in p.stdout.split("\0") if f and "__pycache__" not in Path(f).parts
+            and not os.path.lexists(wt / f)]
+
+
 def check_paths(repo, flag, paths):
     for p in paths:
         # An anchor, not is_absolute: on Windows \shared and C:shared aren't absolute, but
@@ -1080,6 +1138,8 @@ def report(td):
         for name, command in task["checks"].items():
             print(f"  {name}: {describe((task.get('before') or {}).get(name))} -> "
                   f"{describe(after.get(name))}   [{command[:120]}]")
+            if name in task.get("absolute_checks", ()):
+                print("    ^ names the user's checkout: make sure it tested the worktree's code")
         print(f"  full output: {wt / CHECK_DIR}/<name>.log")
     if notes := overlaps(td, task, tree):
         print("\nWARNING, also changed since the task began by:\n"
@@ -1137,6 +1197,7 @@ def cmd_run(a, repo):
         checks = {n: c for n, c in checks.items() if n in a.only or n in extra}
     if unknown := set(a.expect_fail) - set(checks):
         die(f"--expect-fail: no such check: {', '.join(sorted(unknown))}")
+    named = warn_absolute_checks(repo, checks, a.repo)
     # A saved path can be missing in this particular checkout; that only costs speed.
     # as_posix drops a trailing slash, which would spoil the rules against editing links.
     saved = lambda key: [p for p in profile[key] if (repo / p).exists()]
@@ -1163,10 +1224,21 @@ def cmd_run(a, repo):
             dst.parent.mkdir(parents=True, exist_ok=True)
             link_in(dst, repo / link)
             made.append(link)
+        elif missing := missing_ignored(repo, td / "worktree", link):
+            why = (f"--link {link}: the worktree already has {link} (it holds tracked or "
+                   f"unignored files), so it can't be linked, and {len(missing)} ignored "
+                   f"file(s) in it would be missing there, such as {missing[0]}. If the task "
+                   "needs them, link those files, or a folder holding only ignored files. If "
+                   "not, leave out --link.")
+            if link in plain(a.link):
+                remove_task(repo, td, made)
+                die(why)
+            print(f"warning: saved {why} Edits there are refused and left out of the patch.",
+                  file=sys.stderr)
     task = dict(repo=str(repo), base=base, allow=a.allow, links=links, made_links=made,
                 model=a.model,
                 minutes=a.minutes, max_turns=a.max_turns, max_reply=a.max_reply, effort=a.effort,
-                max_reading=a.max_reading, checks=checks,
+                max_reading=a.max_reading, checks=checks, absolute_checks=named,
                 state="running", pid=os.getpid())
     save(td, task)
     if checks:
@@ -1196,7 +1268,9 @@ def cmd_run(a, repo):
 
 def cmd_setup(a, repo):
     profile = load_profile(repo)
-    profile["checks"].update(parse_checks(a.check))
+    new_checks = parse_checks(a.check)
+    warn_absolute_checks(repo, new_checks, a.repo)
+    profile["checks"].update(new_checks)
     check_paths(repo, "--copy", a.copy)
     check_paths(repo, "--link", a.link)
     for key, new in (("copies", a.copy), ("links", a.link)):

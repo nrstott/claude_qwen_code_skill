@@ -309,6 +309,101 @@ class QwenTaskE2ETest(Base):
         self.assertNotIn("b.txt", patch)
         self.assertNotIn("c.txt", patch)
 
+    def test_check_naming_the_checkout_by_absolute_path_warns(self):
+        # Such a check runs and tests the user's checkout, not the worker's code.
+        self.init_repo({"README.md": "# repo\n"})
+        root = self.repo.resolve().as_posix()
+
+        def warned(command, repo=None, **env):
+            p = self.task("setup", "--check", f"c={command}", repo=repo, **env)
+            self.assertEqual(p.returncode, 0, p.stderr)          # a warning, not an error
+            return "warning: check 'c'" in p.stderr
+
+        for command in (f"test -e {root}/README.md", f"cd {root}; true", f"cd {root}&& true",
+                        f"(cd {root})", f"PYTHONPATH={root}:/x true", f"echo $(cat {root}/README.md)",
+                        f"echo `cat {root}/README.md`", f"ls {root}|wc", f"echo {root},1",
+                        f"test -e '{root}'", f'test -e "{root}"', f"test -e {root}"):
+            self.assertTrue(warned(command), command)
+        for command in ("test -e README.md", f"test ! -e {root}-other/x", f"test ! -e {root}.bak",
+                        f"test ! -e /mnt/backup{root}/x", "test -e $PWD/README.md", "true"):
+            self.assertFalse(warned(command), command)
+        # under the home folder: ~ and $HOME spellings
+        for command in ("test -e ~/repo/README.md", "test -e $HOME/repo", "test -e ${HOME}/repo/x"):
+            self.assertTrue(warned(command, HOME=self.tmp.resolve(), USERPROFILE=self.tmp.resolve()),
+                            command)                     # Path.home() reads USERPROFILE on Windows
+        self.assertFalse(warned("test -e ~/repository", HOME=self.tmp.resolve(),
+                                USERPROFILE=self.tmp.resolve()))
+        # the checkout reached through a symlink, and the main checkout named from another worktree
+        alias = self.tmp / "alias"
+        try:
+            alias.symlink_to(self.repo)                  # Windows allows it only in Developer Mode
+        except OSError:
+            alias = None
+        if alias:
+            self.assertTrue(warned(f"test -e {alias.as_posix()}/README.md", repo=alias))
+        wt2 = self.tmp / "wt2"
+        self.git(self.repo, "worktree", "add", "-q", wt2)
+        self.assertTrue(warned(f"test -e {root}/README.md", repo=wt2))
+        p = self.task("setup", "--check", f"abs=test -e {root}/README.md")
+        self.assertIn("If it runs code from there, it tests that code", p.stderr)
+        self.assertIn("relative to the repo root", p.stderr)
+
+    def test_report_repeats_the_absolute_path_warning(self):
+        self.init_repo({"README.md": "# repo\n"})
+        root = self.repo.resolve().as_posix()
+        self.task("setup", "--check", f"abs=test -e {root}/README.md")
+        p = self.task("run", "--name", "abs", "--brief", self.brief(), FAKE_LOG=self.tmp / "fake.log")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("names the user's checkout", p.stdout)
+        p = self.task("report", "abs")
+        self.assertIn("names the user's checkout: make sure it tested", p.stdout)
+
+    def test_link_that_would_leave_ignored_files_out_stops_or_warns(self):
+        self.init_repo({"t/tracked.txt": "x\n", ".gitignore": "t/*.log\ncache/\n"})
+        (self.repo / "t" / "acceptance.log").write_text("ignored\n")
+        (self.repo / "cache" / "sub").mkdir(parents=True)
+        (self.repo / "cache" / "sub" / "a.bin").write_text("x\n")
+        (self.repo / "accept").mkdir()
+        (self.repo / "accept" / "check.sh").write_text("true\n")       # unignored, uncommitted
+        fake = dict(FAKE_LOG=self.tmp / "fake.log")
+        # given on this run: the worker would start on a check that can't find its test
+        p = self.task("run", "--name", "lk", "--brief", self.brief(), "--link", "t", **fake)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--link t:", p.stderr)
+        self.assertIn("t/acceptance.log", p.stderr)
+        self.assertIsNone(self.task_path("lk"))
+        self.assertEqual([p for p in self.home.glob("*/lk") if p.exists()], [])
+        # nothing missing: copied, inside another link, or there with the snapshot
+        for n, args in enumerate((["--copy", "cache", "--link", "cache"],
+                                  ["--link", "cache", "--link", "cache/sub"],
+                                  ["--link", "accept"])):
+            p = self.task("run", "--name", f"ok{n}", "--brief", self.brief(), *args, **fake)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("warning: ", p.stderr, args)
+        # a __pycache__ left by trying the test first is nothing the worker needs
+        (self.repo / "accept" / "__pycache__").mkdir()
+        (self.repo / "accept" / "__pycache__" / "t.cpython.pyc").write_text("x\n")
+        (self.repo / ".gitignore").write_text("t/*.log\ncache/\n__pycache__/\n")
+        p = self.task("run", "--name", "pyc", "--brief", self.brief(), "--link", "accept", **fake)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # a file name that isn't UTF-8: the usual message, and nothing left behind
+        try:
+            open(os.fsencode(self.repo / "t") + b"/caf\xe9.log", "w").close()
+        except OSError:                                  # file systems that insist on UTF-8
+            pass
+        else:
+            p = self.task("run", "--name", "enc", "--brief", self.brief(), "--link", "t", **fake)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("leave out --link", p.stderr)
+            self.assertIsNone(self.task_path("enc"))
+            os.remove(os.fsencode(self.repo / "t") + b"/caf\xe9.log")
+        # a saved link only warns, since it's shared by every task
+        self.assertEqual(self.task("setup", "--link", "t").returncode, 0)
+        p = self.task("run", "--name", "saved", "--brief", self.brief(), **fake)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("warning: saved --link t:", p.stderr)
+
     def test_saved_check_runs_before_and_after_and_report_shows_real_result(self):
         self.init_repo({"README.md": "# repo\n"})
         p = self.task("setup", "--check", "gate=test ! -e sabotage")

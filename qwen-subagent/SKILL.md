@@ -45,7 +45,8 @@ they run several times per task.
 
 - `--copy` gives each worktree its own copy of an ignored directory, such as a build
   cache, so builds start warm. `--link` symlinks one in read-only, such as
-  node_modules. A fresh worktree otherwise has no ignored files.
+  node_modules. A fresh worktree otherwise has no ignored files. `run` takes both too,
+  for one task.
 - `--remove <name or path>` drops a saved entry.
 
 Each check becomes a script in the worktree, `./.qwen-task/<name>`, which the worker is
@@ -127,6 +128,21 @@ Don't put build or test commands in the brief: the worker gets the saved checks 
 their starting results automatically. For a faster check that only suits this task, add
 it to the run: `--check focused='python3 -m pytest -q tests/test_cart.py'`.
 
+If the saved checks don't exercise a new feature, as is common for UI work, write an
+acceptance check before the brief: a worker can otherwise finish with every check green and
+the feature broken. See it fail because the feature is missing, not because of a typo or a
+missing tool, then run with `--expect-fail`. Have it report every failed requirement, not
+just the first. A script that drives a headless browser is a check like any other.
+
+Let the worker read it. An unignored file in the repo is best: it needn't be committed, and
+the patch shows any change the worker makes to it. If it must live in an ignored folder,
+pass that folder with `--link` and have the test find the code from the current directory.
+A path based on the test's own location (a linked file resolves to the user's checkout) or
+an absolute path leads to the user's checkout, so the check tests that code and not the
+worker's. The script warns about absolute paths. A linked test is the user's real file:
+code the worker wrote runs with the check and could change it, and the patch wouldn't
+show that.
+
 For work in several parts, say in which order to build them and to save and test each one
 before planning the next, or send one part per round with `resume`. A worker that tries to
 plan everything first can think past the length of one reply and lose all of it.
@@ -170,7 +186,7 @@ against `--minutes`.
   for when the full set is slow.
 - If a check already fails before the worker starts, the run stops there and shows why,
   since the code or the command is broken. When failing is the point, as with a bug that
-  has a failing test, pass `--expect-fail <check>`.
+  has a failing test or a feature's acceptance check, pass `--expect-fail <check>`.
 - `--no-baseline` skips the checks before the worker starts. The baseline is worth
   keeping: it warms the build and catches a broken start in seconds.
 - `--allow "<prefix>"` lets the worker run other commands too. It is rarely needed,
@@ -200,8 +216,14 @@ Without saved checks, `FINISHED` is only the worker's claim. Either way:
    restate the implementation.
 2. Compare the checks before and after. A check that failed before and still fails may
    not be the worker's doing; one that newly fails is. Run anything the checks don't
-   cover yourself, in the worktree.
+   cover yourself, in the worktree. Behaviour that depends on ignored files the worktree
+   lacks (local data, generated output, the user's own files) can pass there and still be
+   wrong. Copy a sample of that data into the worktree yourself and try it there, or pass
+   `--copy` when you start the task if the worker needs it too. Trying new code in the
+   user's checkout can change their real data.
 3. Look at `refused`. It often explains a strange workaround or a missing check.
+4. Read what the worker's last message says it doubts or couldn't check. It may notice
+   gaps the checks miss, such as a check that went green before the part it tests was built.
 
 `INCOMPLETE` still leaves a patch, which may be useful or half-done. Read the last
 message and stderr before choosing to resume, narrow the task or stop.
